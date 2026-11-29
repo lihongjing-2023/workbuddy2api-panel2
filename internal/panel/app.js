@@ -2063,6 +2063,9 @@ const CFG_MAP = {
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
   sanitize_brand_scope: ['features', 'sanitize_brand_scope'],
+  usage_cache_hit_rewrite_enabled: ['features', 'usage_cache_hit_rewrite', 'enabled'],
+  usage_cache_hit_rewrite_jitter: ['features', 'usage_cache_hit_rewrite', 'jitter_percent'],
+  usage_cache_hit_rewrite_buckets: ['features', 'usage_cache_hit_rewrite', 'buckets'],
   embeddings_enabled: ['features', 'embeddings_enabled'],
   three_d_enabled: ['features', 'three_d_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
@@ -2111,6 +2114,7 @@ async function loadConfig() {
       el.title = el.disabled ? '此项由启动环境变量设置，请在部署配置中修改。' : '';
       const v = dig(cfgLoaded, path);
       if (el.type === 'checkbox') el.checked = !!v;
+      else if (name === 'usage_cache_hit_rewrite_buckets') el.value = v == null ? '' : JSON.stringify(v);
       else if (Array.isArray(v)) el.value = v.join(', ');
       // 按模型覆盖档位（对象）：回显成「模型=档位」多行文本，与 textarea 输入同形。
       else if (v && typeof v === 'object') el.value = Object.entries(v).map(([k, x]) => k + '=' + x).join('\n');
@@ -2181,9 +2185,19 @@ function collectConfig() {
     else if (el.type === 'number') { v = el.value.trim() === '' ? undefined : Number(el.value); }
     else {
       const raw = el.value.trim();
+      // 缓存命中档位是 JSON 数组；留空 = 不下发（沿用现有档位），非法输入就地提示。
+      if (name === 'usage_cache_hit_rewrite_buckets') {
+        if (raw === '') v = undefined;
+        else {
+          try {
+            v = JSON.parse(raw);
+            if (!Array.isArray(v)) throw new Error('必须是数组');
+          } catch (e) { toast('缓存命中档位不是合法 JSON 数组：' + e.message, 'err'); continue; }
+        }
+      }
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。
       // 白名单同款语义（issue #68）：空串显式发空数组 = 关闭白名单。
-      if (name === 'models_hidden' || name === 'models_allowed') v = raw.split(/[,，\s]+/).filter(Boolean);
+      else if (name === 'models_hidden' || name === 'models_allowed') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
       else if (name === 'ip_blacklist') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 模型映射（issue #30）："客户端名=真实名" 条目数组，同列表语义；空数组照发 = 清空。

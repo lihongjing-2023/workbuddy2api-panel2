@@ -1021,6 +1021,11 @@ type Client struct {
 	// 与上游既有行为一致）或 "identity"（仅 system/developer；features.sanitize_brand_scope）。
 	SanitizeBrandScope atomic.Value // string
 
+	// UsageCacheHitRewrite 回程 usage 缓存命中值的概率重写配置快照。
+	// 默认 nil（不重写）；面板保存配置走 SetUsageCacheHitRewrite 原子替换，
+	// 请求热路径只读快照，不与配置对象共享可变 slice。
+	UsageCacheHitRewrite atomic.Pointer[CacheHitRewriteConfig]
+
 	// effortPolicy 网关思考档位策略（config thinking 节，见 effort_policy.go）：
 	// 面板保存配置热更新，chat 热路径用 atomic.Pointer 读取——存入的是规范化后的
 	// 不可变副本，读侧永不加锁，也无数据竞争。
@@ -1130,6 +1135,32 @@ func New() *Client {
 	c.SanitizeFingerprints.Store(true)
 	c.SanitizeBrandScope.Store("all")
 	return c
+}
+
+// SetUsageCacheHitRewrite 发布一份不可变的重写配置快照；关闭时直接清空，
+// 热路径判 nil 即零成本跳过。
+func (c *Client) SetUsageCacheHitRewrite(cfg CacheHitRewriteConfig) {
+	if c == nil {
+		return
+	}
+	cfg.Normalize()
+	if !cfg.Enabled {
+		c.UsageCacheHitRewrite.Store(nil)
+		return
+	}
+	cp := cfg.Clone()
+	c.UsageCacheHitRewrite.Store(&cp)
+}
+
+// UsageCacheHitRewriteSnapshot 返回当前配置副本；关闭时返回零值。
+func (c *Client) UsageCacheHitRewriteSnapshot() CacheHitRewriteConfig {
+	if c == nil {
+		return CacheHitRewriteConfig{}
+	}
+	if p := c.UsageCacheHitRewrite.Load(); p != nil {
+		return p.Clone()
+	}
+	return CacheHitRewriteConfig{}
 }
 
 // gzipMinChatBody 出站 chat body 触发 gzip 压缩的最小字节数。

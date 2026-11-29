@@ -254,6 +254,8 @@ func main() {
 	up.ProxyPool = proxies
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
 	up.SanitizeBrandScope.Store(cfg.Features.SanitizeBrandScope)
+	// 回程 usage 缓存命中概率重写：面板保存热生效，见 saveConfig。
+	up.SetUsageCacheHitRewrite(cfg.Features.UsageCacheHitRewrite)
 	up.KeepRecentRounds.Store(int64(cfg.Prompt.KeepRecentRounds))
 	// 思考档位策略（thinking 节）：启动装载，面板保存配置时经 saveConfig 热更新。
 	up.SetEffortPolicy(effortPolicyOf(cfg))
@@ -851,6 +853,7 @@ func configureThreeDCredentials(up *upstream.Client, cfg *Config) *upstream.Stat
 //
 // 热生效范围（设计取舍）：
 //   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
+//   - features.usage_cache_hit_rewrite → up.SetUsageCacheHitRewrite（原子快照，下一次请求即生效）
 //   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring（含快过期窗口）/SetAccountPriority/SetAccountShare/SetCreditFloor
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
 //
@@ -1019,6 +1022,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		up.ProxyPool.SetExitLookup(newCfg.Features.ProxyExitLookup)
 	}
 	up.SanitizeBrandScope.Store(newCfg.Features.SanitizeBrandScope)
+	up.SetUsageCacheHitRewrite(newCfg.Features.UsageCacheHitRewrite)
 	up.KeepRecentRounds.Store(int64(newCfg.Prompt.KeepRecentRounds))
 	// 3D 临时凭证热生效：面板保存后整体替换手工凭证表（内容不进日志）。
 	// 自动签发开关（three_d_auto_token）只在启动时装配，面板改了它要重启才生效。

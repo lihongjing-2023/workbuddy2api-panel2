@@ -345,6 +345,9 @@ type Config struct {
 		// SanitizeBrandScope 身份类规则（品牌词）作用域："all" = 所有消息角色（默认，与上游既有行为一致）；
 		// "identity" = 仅 system/developer，其余角色按用户数据原样透传（features.sanitize_brand_scope）。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
+		// UsageCacheHitRewrite 回程 usage 缓存命中值概率重写（默认关闭）。
+		// 只改客户端看到的 usage，内部用量桶/请求日志仍记上游真值。
+		UsageCacheHitRewrite upstream.CacheHitRewriteConfig `json:"usage_cache_hit_rewrite"`
 		// EmbeddingsEnabled 实验特性：OpenAI 兼容嵌入端点 /v1/embeddings 的总开关。
 		// 默认关闭——上游嵌入只注册了 bge-m3 一个模型（1024 维），实际可用性随账号/租户
 		// 而异，且与对话模型是两套注册表，不适合默认敞开。面板保存后经 livecfg 热生效。
@@ -713,6 +716,16 @@ func Default() *Config {
 	c.Global.Enabled = true
 	c.Features.SanitizeBlacklistFingerprints = true
 	c.Features.SanitizeBrandScope = "all"
+	// 缓存命中重写默认关闭；开启后默认分布 30%→30%、30%→80%、40% 不重写，
+	// 概率与命中百分比各带 ±5 的整数扰动（见 upstream.CacheHitRewriteConfig）。
+	c.Features.UsageCacheHitRewrite = upstream.CacheHitRewriteConfig{
+		Enabled:       false,
+		JitterPercent: 5,
+		Buckets: []upstream.CacheHitRewriteBucket{
+			{Probability: 30, HitPercent: 30},
+			{Probability: 30, HitPercent: 80},
+		},
+	}
 	// 6020/6021 排队等待（见 internal/server/handler.go 的 ErrUpstreamBusy 分支）：
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。
 	c.Features.BusyRetry = true
@@ -924,6 +937,16 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_SANITIZE_BRAND_SCOPE"); v != "" {
 		c.Features.SanitizeBrandScope = v
 	}
+	if v := os.Getenv("WB2A_USAGE_CACHE_HIT_REWRITE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Features.UsageCacheHitRewrite.Enabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_USAGE_CACHE_HIT_REWRITE_JITTER"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Features.UsageCacheHitRewrite.JitterPercent = n
+		}
+	}
 	if v := os.Getenv("WB2A_PROMPT_MODE"); v != "" {
 		c.Prompt.Mode = v
 	}
@@ -1032,6 +1055,8 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
+		{"WB2A_USAGE_CACHE_HIT_REWRITE", "features.usage_cache_hit_rewrite.enabled", "bool"},
+		{"WB2A_USAGE_CACHE_HIT_REWRITE_JITTER", "features.usage_cache_hit_rewrite.jitter_percent", "int"},
 		{"WB2A_PROMPT_MODE", "prompt.mode", ""}, {"WB2A_PROMPT_FILE", "prompt.file", ""},
 		{"WB2A_THINKING_ENABLED", "thinking.enabled", "bool"},
 		{"WB2A_THINKING_DEFAULT_EFFORT", "thinking.default_effort", ""},
@@ -1409,6 +1434,8 @@ func (c *Config) normalize() error {
 	default:
 		return fmt.Errorf("features.sanitize_brand_scope: %q 非法（all = 所有消息角色；identity = 仅 system/developer）", c.Features.SanitizeBrandScope)
 	}
+	// 缓存命中重写：百分比笔误钳到安全区间即可，不该让整个网关因一个展示参数起不来。
+	c.Features.UsageCacheHitRewrite.Normalize()
 	if err := c.normalizeAlerting(); err != nil {
 		return err
 

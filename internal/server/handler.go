@@ -2079,6 +2079,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
+				upstream.WithUsageCacheHitRewrite(h.cfg.Upstream.UsageCacheHitRewriteSnapshot()),
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
 				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
@@ -2381,6 +2382,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			resp["model"] = modelEcho
 		}
 		learnRescue()
+		// 统计已按上游真值记完，再重写回客户端的 usage；Responses 兜底路径
+		// 读的也是这份 body，因此一并覆盖。
+		if u, ok := resp["usage"].(map[string]any); ok {
+			resp["usage"] = upstream.RewriteUsageCacheHit(u, h.cfg.Upstream.UsageCacheHitRewriteSnapshot(), nil)
+		}
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess

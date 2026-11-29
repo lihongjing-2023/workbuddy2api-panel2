@@ -96,6 +96,14 @@
   "features": {
     "sanitize_blacklist_fingerprints": true,
     "sanitize_brand_scope": "all",
+    "usage_cache_hit_rewrite": {
+      "enabled": false,
+      "jitter_percent": 5,
+      "buckets": [
+        { "probability": 30, "hit_percent": 30 },
+        { "probability": 30, "hit_percent": 80 }
+      ]
+    },
     "login_bind_proxy": true,
     "proxy_exit_lookup": false,
     "embeddings_enabled": false,
