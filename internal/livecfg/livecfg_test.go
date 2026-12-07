@@ -1,6 +1,9 @@
 package livecfg
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 // TestNormalizeHiddenModels 归一化语义：
 //   - nil/空/全空白 → nil（不隐藏）
@@ -151,6 +154,47 @@ func TestNormalizeModelAliases(t *testing.T) {
 	got = NormalizeModelAliases([]string{"  alias1 =glm-5.2  "})
 	if got["cn:alias1"] != "glm-5.2" {
 		t.Errorf("trim: cn:alias1 = %q, want glm-5.2 (%v)", got["cn:alias1"], got)
+	}
+}
+
+// TestNormalizeModelAliasChains 多候选别名：按序保留、去重、可跨域指向；
+// 旧单值别名仍走 NormalizeModelAliases 取首候选，行为零回归。
+func TestNormalizeModelAliasChains(t *testing.T) {
+	if got := NormalizeModelAliasChains(nil); got != nil {
+		t.Fatalf("nil → %v, want nil", got)
+	}
+	got := NormalizeModelAliasChains([]string{"  My-GPT = glm-5.2 | glm-4.7 ,glm-4.6-air | glm-5.2  "})
+	want := []string{"glm-5.2", "glm-4.7", "glm-4.6-air"}
+	for _, k := range []string{"cn:my-gpt", "global:my-gpt"} {
+		if !reflect.DeepEqual(got[k], want) {
+			t.Errorf("裸名键 %q = %v, want %v", k, got[k], want)
+		}
+	}
+
+	got = NormalizeModelAliasChains([]string{"cn:opus=global:gpt-5.4|glm-5.2"})
+	if !reflect.DeepEqual(got["cn:opus"], []string{"global:gpt-5.4", "glm-5.2"}) {
+		t.Errorf("跨域候选应原样保留: %v", got["cn:opus"])
+	}
+	if _, ok := got["global:opus"]; ok {
+		t.Error("cn: 前缀键不应登记到 global 域")
+	}
+
+	// 单候选自映射按旧语义丢弃；多候选保留同名首项（先试原名再降级）。
+	got = NormalizeModelAliasChains([]string{"self=self|glm-5.2", "only=only",
+		"gpt-5.4=gpt-5.4,gpt-5.3,gpt-5.2"})
+	if !reflect.DeepEqual(got["cn:self"], []string{"self", "glm-5.2"}) {
+		t.Errorf("多候选应保留自映射首项，got %v", got["cn:self"])
+	}
+	if _, ok := got["cn:only"]; ok {
+		t.Error("单候选自映射应整条丢弃")
+	}
+	if !reflect.DeepEqual(got["cn:gpt-5.4"], []string{"gpt-5.4", "gpt-5.3", "gpt-5.2"}) {
+		t.Errorf("同名真实模型链 = %v, want [gpt-5.4 gpt-5.3 gpt-5.2]", got["cn:gpt-5.4"])
+	}
+
+	legacy := NormalizeModelAliases([]string{"a=glm-5.2|glm-4.7"})
+	if legacy["cn:a"] != "glm-5.2" {
+		t.Errorf("旧查询口径应取首候选，got %q", legacy["cn:a"])
 	}
 }
 

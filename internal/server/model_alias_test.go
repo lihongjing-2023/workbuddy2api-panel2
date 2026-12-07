@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -171,6 +172,128 @@ func TestModelAliasWildcard(t *testing.T) {
 	// 不认识的名字仍然不命中（不猜、不悄悄换模型）
 	if _, ok := h.modelAlias("cn", "something-else"); ok {
 		t.Error("未配置的名字不应被兜底")
+	}
+}
+
+// TestModelAliasChainLookup 候选链查找：精确键、域前缀、通配都返回整链（按配置顺序）。
+func TestModelAliasChainLookup(t *testing.T) {
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}),
+		Upstream: newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true }),
+		Live: livecfg.New(livecfg.Snapshot{
+			ModelAliasChains: livecfg.NormalizeModelAliasChains([]string{
+				"my-glm=glm-5.2|glm-4.7",
+				"cn:opus=global:gpt-5.4|glm-5.2",
+				"claude-*=glm-5.3-flash|glm-4.6-air",
+			}),
+		}),
+	})
+	cases := []struct {
+		realm, bare string
+		want        []string
+	}{
+		{"cn", "my-glm", []string{"glm-5.2", "glm-4.7"}},
+		{"cn", "opus", []string{"global:gpt-5.4", "glm-5.2"}},
+		{"cn", "claude-sonnet-4-6", []string{"glm-5.3-flash", "glm-4.6-air"}},
+	}
+	for _, tc := range cases {
+		got, ok := h.modelAliasChain(tc.realm, tc.bare)
+		if !ok || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s:%s 候选链 = %v ok=%v, want %v", tc.realm, tc.bare, got, ok, tc.want)
+		}
+	}
+	if _, ok := h.modelAliasChain("global", "opus"); ok {
+		t.Error("cn: 前缀键不应在 global 域命中")
+	}
+	// 旧查询口径仍只取首候选。
+	if got, ok := h.modelAlias("cn", "my-glm"); !ok || got != "glm-5.2" {
+		t.Errorf("modelAlias 应取首候选，got %q ok=%v", got, ok)
+	}
+}
+
+// TestModelAliasChainFallbackOn6004 端到端：别名链三候选，前两个 6004 → 同账号
+// 依次换到第三个并成功；冷却记在前两个真实模型名下，已冷却的名字不再重复请求。
+func TestModelAliasChainFallbackOn6004(t *testing.T) {
+	const bodyNoReset = `{"error":{"code":6004,"message":"rate limit exceeded"}}`
+	up := &modelAwareUpstream{reply: []struct {
+		status int
+		body   string
+	}{
+		{429, bodyNoReset},
+		{429, bodyNoReset},
+		{200, okChatSSE},
+	}}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{
+		Pool:      p,
+		Upstream:  up.client(),
+		MaxRotate: 4,
+		Live: livecfg.New(livecfg.Snapshot{
+			ModelAliasChains: livecfg.NormalizeModelAliasChains([]string{"my-glm=glm-a|glm-b|glm-c"}),
+		}),
+	})
+	rec := doFallbackChat(h, "my-glm")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200, body=%s", rec.Code, rec.Body)
+	}
+	want := []string{"glm-a", "glm-b", "glm-c"}
+	seen := up.seen()
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("上游收到模型序列 %v, want %v", seen, want)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if got := resp["model"]; got != "my-glm" {
+		t.Errorf("响应 model = %v, want 客户端原发名 my-glm", got)
+	}
+	// 6004 冷却按"账号 × 实际出站模型"记，失败的候选被冻结，成功候选未被冻结。
+	for _, name := range []string{"glm-a", "glm-b"} {
+		if !p.ModelBlocked(name).Blocked {
+			t.Errorf("%s 应因 6004 处于模型级冷却", name)
+		}
+	}
+	if p.ModelBlocked("glm-c").Blocked {
+		t.Error("成功的候选 glm-c 不应被冷却")
+	}
+}
+
+// TestModelAliasChainKeepsRealNameFirst 用户场景：对外提供 gpt-5.4，同名真实模型就是
+// 首候选；前两次 6004 后依次降到 gpt-5.3、gpt-5.2，而不是一上来就跳过原名。
+func TestModelAliasChainKeepsRealNameFirst(t *testing.T) {
+	const bodyNoReset = `{"error":{"code":6004,"message":"rate limit exceeded"}}`
+	up := &modelAwareUpstream{reply: []struct {
+		status int
+		body   string
+	}{
+		{429, bodyNoReset},
+		{429, bodyNoReset},
+		{200, okChatSSE},
+	}}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{
+		Pool:      p,
+		Upstream:  up.client(),
+		MaxRotate: 4,
+		Live: livecfg.New(livecfg.Snapshot{
+			ModelAliasChains: livecfg.NormalizeModelAliasChains([]string{"gpt-5.4=gpt-5.4,gpt-5.3,gpt-5.2"}),
+		}),
+	})
+	rec := doFallbackChat(h, "gpt-5.4")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200, body=%s", rec.Code, rec.Body)
+	}
+	want := []string{"gpt-5.4", "gpt-5.3", "gpt-5.2"}
+	if got := up.seen(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("上游收到 %v, want %v（首个必须是原名）", got, want)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("响应解析失败: %v", err)
+	}
+	if got := resp["model"]; got != "gpt-5.4" {
+		t.Errorf("响应 model = %v, want gpt-5.4", got)
 	}
 }
 

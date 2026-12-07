@@ -49,7 +49,8 @@ type Snapshot struct {
 	AllowedModels map[string]struct{}
 	// AllowlistEnabled 白名单是否启用（归一化结果非空即启用）；false = 全部放行。
 	AllowlistEnabled bool
-	ModelAliases     map[string]string // 客户端名 → 真实模型名（键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
+	ModelAliases     map[string]string   // 客户端名 → 真实模型名（首候选；键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
+	ModelAliasChains map[string][]string // 客户端名 → 真实模型候选链（按序尝试，失败/冷却后换下一个）；nil = 不映射。值可带 realm 前缀跨域指向。
 	// ModelFallback 模型降级路由表（pool.model_fallback）：6004 模型级限流时改用
 	// 的等价模型（裸名 → 裸名）。nil = 不降级。与 aliases 的区别：aliases 是
 	// 「客户端名→真实名」的静态映射，本表是「限流时的临时改道」，且不写持久状态。
@@ -114,38 +115,83 @@ func (b IPBlacklist) Blocks(addr string) bool {
 	return false
 }
 
-// NormalizeModelAliases 把用户配置的 aliases 条目（"客户端名=真实模型名"）归一化为查找表。
+// splitAliasCandidates 把别名值拆成候选列表。
+// 分隔符兼容 "," / "，" / "|"：配置 JSON 里一个数组元素就是一条映射，值里写逗号最自然；
+// 面板文本框用 "|" 分隔候选（避免和老版"逗号分隔映射条目"冲突）。顺序保留、去重。
+func splitAliasCandidates(v string) []string {
+	fields := strings.FieldsFunc(v, func(r rune) bool {
+		return r == ',' || r == '，' || r == '|'
+	})
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		key := strings.ToLower(f)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+// NormalizeModelAliasChains 把 aliases 条目（"客户端名=真实名1,真实名2,..."）归一化成
+// 查找表：客户端名 → **按序**候选链。首候选用于首次出站改写，后续候选在 6004/
+// 本地配额降级时依次尝试；冷却/去重口径由请求路径复用既有机制，不在这里判。
 //
-// 语义：
-//   - 条目按第一个 "=" 拆键值；键/值都 Trim 空间，键小写存储（查找端同样小写——
-//     OpenAI 生态的模型名事实大小写不敏感，而 WorkBuddy 上游目录 id 是小写，
-//     归一化避免 "DeepSeek-V4.1-Flash" 这类拼法查空）。
-//   - 键带合法 realm 前缀（"cn:"/"global:"）→ 键存 "cn:x" 全量形式，只在该域生效；
-//     裸名 → 同时登记 "cn:x" 与 "global:x"，两域都生效（与 NormalizeHiddenModels 同口径）。
-//   - 值原样保留（含值里的 realm 前缀——映射完再走一遍 resolveModel，
-//     所以别名可以跨域指向："my-glm" → "global:glm-5.2" 合法）。
-//   - 无 "="、空键、空值、键==值（大小写不敏感）→ 丢弃（自我映射还可能成环）。
-//   - 同一键后写条目覆盖先写条目（配置里重复定义以最后一条为准，与 map 字面量一致）。
-func NormalizeModelAliases(in []string) map[string]string {
+// 键的口径与旧 NormalizeModelAliases 完全一致：第一个 "=" 拆键值、键小写、
+// "cn:"/"global:" 前缀只在该域生效、裸名两域都登记、后写覆盖先写。
+// 值保留原样（含 realm 前缀，可跨域指向）；无 "="、空键、空候选链的条目丢弃。
+// 自映射口径：单候选且键==候选（大小写不敏感）按旧语义丢弃；多候选时**保留**
+// 与键同名的首项——"客户端名就是首个真实名，失败再逐级降级"是本功能的核心用法
+// （gpt-5.4=gpt-5.4,gpt-5.3,gpt-5.2）。后续候选按裸名去重，不会回到已试过的模型。
+func NormalizeModelAliasChains(in []string) map[string][]string {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(in)*2)
+	out := make(map[string][]string, len(in)*2)
 	for _, item := range in {
 		k, v, ok := strings.Cut(item, "=")
 		if !ok {
 			continue
 		}
 		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.TrimSpace(v)
-		if k == "" || v == "" || strings.EqualFold(k, v) {
+		cands := splitAliasCandidates(v)
+		if k == "" || len(cands) == 0 {
+			continue
+		}
+		// 单候选自映射＝空转映射，按旧语义整条丢弃；多候选时保留同名首项。
+		if len(cands) == 1 && strings.EqualFold(k, cands[0]) {
 			continue
 		}
 		if prefix, bare, cut := strings.Cut(k, ":"); cut && (prefix == "cn" || prefix == "global") {
-			out[prefix+":"+bare] = v
+			out[prefix+":"+bare] = cands
 		} else {
-			out["cn:"+k] = v
-			out["global:"+k] = v
+			out["cn:"+k] = cands
+			out["global:"+k] = cands
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeModelAliases 旧的单值别名表：取候选链首项。
+// /v1/capacity 等只需"这个别名最终落到哪个模型"的读点继续用它，行为对老配置逐字节不变。
+func NormalizeModelAliases(in []string) map[string]string {
+	chains := NormalizeModelAliasChains(in)
+	if len(chains) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(chains))
+	for k, v := range chains {
+		if len(v) > 0 {
+			out[k] = v[0]
 		}
 	}
 	if len(out) == 0 {

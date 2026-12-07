@@ -2200,8 +2200,14 @@ function collectConfig() {
       else if (name === 'models_hidden' || name === 'models_allowed') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
       else if (name === 'ip_blacklist') v = raw.split(/[,，\s]+/).filter(Boolean);
-      // 模型映射（issue #30）："客户端名=真实名" 条目数组，同列表语义；空数组照发 = 清空。
-      else if (name === 'models_aliases') v = raw.split(/[,，]+/).map(s => s.trim()).filter(Boolean);
+      // 模型映射：条目用分号/换行分隔；值里用 | 分隔多个候选，按顺序降级。
+      // 兼容老版"逗号分隔多个单值条目"：整串没有候选/条目分隔符、且每段都带 "=" 时
+      // 仍按逗号拆条目；否则整串当一条（让值里的逗号也能当候选分隔符）。
+      else if (name === 'models_aliases') {
+        const s = raw.replace(/\r/g, '');
+        const legacy = !/[|；;\n]/.test(s) && s.split(/[,，]/).every(seg => !seg.trim() || seg.includes('='));
+        v = (legacy ? s.split(/[,，]+/) : s.split(/[；;\n]+/)).map(x => x.trim()).filter(Boolean);
+      }
       // 覆盖型字段空串照发（见 CLEARABLE_CFG）；其余空 = 不下发。
       else if (raw === '') v = CLEARABLE_CFG.has(name) ? '' : undefined;
       else if (name.endsWith('_hours')) v = raw.split(/[,，\s]+/).filter(Boolean).map(Number);

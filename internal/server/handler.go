@@ -183,6 +183,7 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		AllowedModels:         allowed,
 		AllowlistEnabled:      enabled,
 		ModelAliases:          livecfg.NormalizeModelAliases(h.cfg.ModelsAliases),
+		ModelAliasChains:      livecfg.NormalizeModelAliasChains(h.cfg.ModelsAliases),
 		IPBlacklist:           livecfg.NormalizeIPBlacklist(h.cfg.IPBlacklist),
 	}
 }
@@ -192,32 +193,51 @@ func (h *Handler) ipBlocked(r *http.Request) bool {
 	return h.loadLive().IPBlacklist.Blocks(requestClientIP(r))
 }
 
-// modelAlias 查 aliases 映射（issue #30）：客户端名（剥 realm 前缀后的裸名，
-// 大小写不敏感）命中映射 → 返回真实模型名（原样，可再带 realm 前缀跨域指向）；
-// 未命中 → ("", false)。查找键与 livecfg.NormalizeModelAliases 的归一化口径配对：
-// realm+":"+小写裸名。
+// modelAlias 查 aliases 映射（issue #30）：返回候选链首项。
+// /v1/capacity 等只需"最终落到哪个模型"的读点继续用它；请求路径用 modelAliasChain 拿全链。
 func (h *Handler) modelAlias(realm, bare string) (string, bool) {
-	if bare == "" {
+	chain, ok := h.modelAliasChain(realm, bare)
+	if !ok || len(chain) == 0 {
 		return "", false
 	}
-	aliases := h.loadLive().ModelAliases
-	key := strings.ToLower(realm) + ":" + strings.ToLower(bare)
-	if target, ok := aliases[key]; ok {
-		return target, true
+	return chain[0], true
+}
+
+// modelAliasChain 查 aliases 候选链：客户端名（剥 realm 前缀后的裸名，大小写不敏感）
+// 命中映射 → 返回**按序**真实模型名列表（原样，可带 realm 前缀跨域指向）。
+// 精确键优先，其次通配键（`claude-*` 这类）；map 无序，命中多个通配时按模式更长优先、
+// 同长取字典序，保证 `cn:claude-*` 稳定压过 `*`。查找键与
+// livecfg.NormalizeModelAliasChains 的归一化口径配对：realm+":"+小写裸名。
+func (h *Handler) modelAliasChain(realm, bare string) ([]string, bool) {
+	if bare == "" {
+		return nil, false
 	}
-	// 精确键没中再看通配键（`claude-*` 这类）。map 无序，命中多个时按模式更长优先、
-	// 同长取字典序，保证 `cn:claude-*` 稳定压过 `*`。
-	bestKey, bestTarget := "", ""
-	for pattern, target := range aliases {
-		if target == "" || !strings.ContainsAny(pattern, "*?") || !wildcardMatch(pattern, key) {
+	snap := h.loadLive()
+	aliases := snap.ModelAliasChains
+	// 老快照（或裸用 Handler 的测试）只填了 ModelAliases：把它包成单元素链，
+	// 保证 issue #30 的单值映射行为逐字节不变。
+	if len(aliases) == 0 && len(snap.ModelAliases) > 0 {
+		aliases = make(map[string][]string, len(snap.ModelAliases))
+		for k, v := range snap.ModelAliases {
+			aliases[k] = []string{v}
+		}
+	}
+	key := strings.ToLower(realm) + ":" + strings.ToLower(bare)
+	if targets, ok := aliases[key]; ok && len(targets) > 0 {
+		return targets, true
+	}
+	bestKey := ""
+	var bestTargets []string
+	for pattern, targets := range aliases {
+		if len(targets) == 0 || !strings.ContainsAny(pattern, "*?") || !wildcardMatch(pattern, key) {
 			continue
 		}
 		if bestKey == "" || len(pattern) > len(bestKey) ||
 			(len(pattern) == len(bestKey) && pattern < bestKey) {
-			bestKey, bestTarget = pattern, target
+			bestKey, bestTargets = pattern, targets
 		}
 	}
-	return bestTarget, bestKey != ""
+	return bestTargets, bestKey != ""
 }
 
 // wildcardMatch 大小写不敏感通配：`*` 任意串（含空）、`?` 单字节。
@@ -1140,9 +1160,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// modelEcho 非空 = 本请求走了映射，响应侧（SSE 帧 / 聚合体）把 model 覆写回
 	// 客户端原发名——严格校验「响应 model == 请求 model」的客户端不会当场报错。
 	// routeModel = 选号/粘性/账本使用的模型名（映射后为真实名，可带 realm 前缀）。
+	// aliasCandidates = 候选链里除首项外的降级目标；首项即本轮首个实际出站模型。
 	modelEcho := ""
 	routeModel := peek.Model
-	if aliasTarget, aliased := h.modelAlias(realm, bareModel); aliased && aliasTarget != "" {
+	aliasCandidates := []string{}
+	if chain, aliased := h.modelAliasChain(realm, bareModel); aliased && len(chain) > 0 {
+		aliasTarget := chain[0]
+		aliasCandidates = chain[1:]
 		var obj map[string]any
 		if json.Unmarshal(body, &obj) == nil {
 			if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
@@ -1152,7 +1176,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					realm, bareModel = resolveModel(aliasTarget)
 					modelEcho = peek.Model
 					routeModel = aliasTarget
-					log.Printf("INFO: [server] model alias applied: %s -> %s", peek.Model, aliasTarget)
+					log.Printf("INFO: [server] model alias applied: %s -> %s (%d candidate(s))", peek.Model, aliasTarget, len(chain))
 				}
 			}
 		}
@@ -1172,9 +1196,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// fallbackTried 记录本请求**已试过的降级目标**，防 A→B→A 循环。
 	// 与 tried（按账号去重）正交：降级是「同账号换模型」，故需独立追踪。
 	fallbackTried := map[string]bool{}
-	// fallbackTo 返回 curModel 的等价模型（未配置 / 已试过 / 自指 → 空）。
+	// aliasTargetReady 检查别名候选是否可接：过滤已试过、自指、白/黑名单。
+	// 候选可带 cn:/global: 前缀跨域指向，故按解析后的 (realm, bare) 查表；
+	// 裸名候选沿用 resolveModel 的默认域（cn），与首次映射口径一致。
+	aliasTargetReady := func(to string) bool {
+		if to == "" || fallbackTried[to] {
+			return false
+		}
+		nextRealm, nextBare := resolveModel(to)
+		if nextBare == "" || nextBare == curModel || fallbackTried[nextBare] {
+			return false
+		}
+		return h.allowedModel(nextRealm, nextBare) && !h.hiddenModel(nextRealm, nextBare)
+	}
+
+	// fallbackTo 返回 curModel 的下一降级目标（未配置 / 已试过 / 自指 → 空）。
 	fallbackTo := func() string {
-		// 一、模型限流映射的策略链优先：它是运维在面板上对「这个模型额度用尽后该去哪」的
+		// 零、别名候选链：最贴近「客户端点名要的名字」的意图，优先于面板策略链和老表。
+		// 每轮只取一个未试过的候选；6004 写冷却、选号跳过冷却、fallbackTried 防环
+		// 都沿用既有口径——冷却中的账号/模型不会被这里硬拉回来重试。
+		for _, to := range aliasCandidates {
+			if aliasTargetReady(to) {
+				return to
+			}
+		}
+		// 一、模型限流映射的策略链：运维在面板上对「这个模型额度用尽后该去哪」的
 		// 显式声明，比全局 model_fallback 表更精确（可带域前缀、可写倍率备注）。
 		// 白/黑名单过滤不因来源而放松 —— 链上指到禁用模型就当该环不成立，继续走老表，
 		// 而不是把用户硬送到一个不许用的模型上。
@@ -1206,20 +1252,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		return to
 	}
-	// applyFallback 把本轮模型切到等价模型，并重写出站 body 的顶层 model。
-	// 只改 curModel —— bareModel 保持原模型（日志里的「原模型 -> 等价模型」、提示语、
-	// 路由显示都用它）；记账与冷却都跟着 curModel，见上。
+	// applyFallback 把本轮模型切到降级目标，并重写出站 body 的顶层 model。
+	// bareModel 保持原模型（日志里的「原模型 -> 等价模型」、提示语、路由显示都用它）；
+	// 记账与冷却都跟着 curModel（裸名），见上。
 	applyFallback := func(to string) bool {
-		if to == "" {
+		_, nextBare := resolveModel(to)
+		if nextBare == "" {
 			return false
 		}
 		fallbackTried[to] = true
+		fallbackTried[nextBare] = true
 		// 这里不打日志：三个调用点的措辞不一样（6004 冷却、无号可接、本地配额降级），
 		// 各自打自己的那行，免得这里写死一种原因把别的场景说错。
-		curModel = to
-		// 出站 body 重写：上游必须收到等价模型名。与上方 models.aliases 同一手法
-		// （解析 → 改顶层 model → 重序列化），保持单一路径、避免两套改写逻辑漂移。
-		// 解析失败时不动 body —— 那说明请求体本就不是合法 JSON，后续会按原样失败。
+		curModel = nextBare
+		// 只有显式带 cn:/global: 前缀的候选才切 realm；裸名目标沿用当前 realm，
+		// 与既有 pool.model_fallback / 策略链行为一致。
+		if i := strings.IndexByte(to, ':'); i > 0 {
+			p := to[:i]
+			if p == "cn" || p == "global" {
+				realm = p
+			}
+		}
+		routeModel = to
+		// 出站 body 重写：上游必须收到降级目标名（前缀由出站归一化剥掉）。与上方
+		// models.aliases 同一手法，保持单一路径、避免两套改写逻辑漂移。
+		// 解析失败时不动 body —— 那说明请求体本就不是合法 JSON，后续按原样失败。
 		var obj map[string]any
 		if json.Unmarshal(body, &obj) == nil {
 			obj["model"] = to
