@@ -1,7 +1,6 @@
 {
   "listen": "127.0.0.1:7863",
   "api_key": "test_key",
-  "auth_dir": "./auths",
   "state_file": "./data/state.json",
   "dns_servers": [],
   "server": {
@@ -81,7 +80,17 @@
     "timeout_seconds": 120,
     "tls_fingerprint": "node",
     "header_timeout_seconds": 120,
+    "model_header_timeout_seconds": {
+      "glm-5.3-flash": 240,
+      "glm-5.3": 300,
+      "deepseek-v4.1-flash": 600,
+      "deepseek-v4-flash": 600
+    },
     "idle_timeout_seconds": 300,
+    "_comment_connpool": "出站连接池按账号凭据隔离：同一上游主机下两个账号绝不共用一条 TCP/TLS（连接层身份隔离，不是性能调优）。关掉即回落单池。",
+    "conn_pool_per_credential": true,
+    "conn_pool_max_identities": 512,
+    "conn_pool_idle_seconds": 300,
     "user_agent": "",
     "client_version": "",
     "cli_version": "",
@@ -95,7 +104,7 @@
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,
-    "sanitize_brand_scope": "all",
+    "sanitize_brand_scope": "identity",
     "usage_cache_hit_rewrite": {
       "enabled": false,
       "jitter_percent": 5,
@@ -119,11 +128,12 @@
     "three_d_auto_token": true
   },
   "models": {
-    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。allowed: 模型白名单（issue #68），条目语法同 hidden；空数组 = 不启用（默认放行全部）；非空时仅白名单内模型可列出与调用，与 hidden 共存取交集。",
+    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。allowed: 模型白名单（issue #68），条目语法同 hidden；空数组 = 不启用（默认放行全部）；非空时仅白名单内模型可列出与调用，与 hidden 共存取交集。bare_realm: 裸名（不带 cn:/global: 前缀）的域偏好（issue #320），三档：留空/cn=固定走 cn（默认，现状）；global=global 有健康号且该域目录确有这个模型才走，否则回 cn；auto=两域目录都已知时按可接号数取多、平手回 cn。目录未知的域不参与，宁可回 cn 也不打没有该模型的域（上游回请求级 4xx 不换号）。保存即热生效。",
     "hidden": [],
     "allowed": [],
     "_aliases_comment": "模型名称映射：\"客户端名=真实名\"；值用 | 或逗号分隔多个候选时按顺序降级（限流/冷却后自动换下一个）。首项可与客户端名相同，例如 \"gpt-5.4=gpt-5.4,gpt-5.3,gpt-5.2\"：先按原名请求，限流再逐级降级。裸名键两域生效，cn:/global: 前缀只在该域生效；响应回显客户端原发名，目标仍受黑白名单约束。",
-    "aliases": []
+    "aliases": [],
+    "bare_realm": ""
   },
   "security": {
     "_comment": "入站访问控制（issue #244）。ip_blacklist: 拒绝的客户端 IP / CIDR 列表，一条一项（裸 IP 或 1.2.3.0/24）。命中即在入口回 403 ip_blocked，不选号、不写请求日志；/healthz 与 /panel/ 豁免（坏规则不会让探活失败、也不会把你关在面板外）。判定用的客户端 IP：直连对端是回环/私网时信 X-Forwarded-For 首段（Caddy 反代、Docker 桥接都属这类），否则用 TCP 对端地址。面板保存后热生效。",
@@ -167,12 +177,20 @@
     "credit_floor": 100,
     "model_quota_skip_percent": 0,
     "reserve_credits": 10,
-    "model_fallback": {}
+    "model_fallback": {},
+    "_comment_quotascan": "主动配额扫描：真计费请求（每条线一次最小对话），默认关闭。只扫每个账号近期实测过的模型，每轮最多 quota_scan_batch 条。",
+    "quota_scan_enabled": false,
+    "quota_scan_interval_minutes": 360,
+    "quota_scan_batch": 4,
+    "quota_scan_models": [],
+    "quota_scan_max_fails": 3
   },
   "session_sticky": {
     "enabled": true,
     "ttl": "30m",
-    "gc_interval": "5m"
+    "gc_interval": "5m",
+    "history_depth": 3,
+    "max_messages": 0
   },
   "admin": {
     "enabled": false,

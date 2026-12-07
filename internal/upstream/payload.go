@@ -17,6 +17,12 @@ import (
 // reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
 var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
 
+// nulPattern 匹配 pattern 里对 NUL 码位的引用：RE2 的 \x{0} / \x00，JS 的 \u0000 / \u{0}。
+// issue #333：上游对这类 pattern 回 11133 整包拒收（上报者实测 400，删掉 pattern 即 200）。
+// 本网关 29 号池 35 次真号请求复现不到（同一 payload 全 200），但丢掉一条 pattern 只是
+// 放宽一条本地入参正则，与 #276 同口径，留着则可能整包工具作废。
+var nulPattern = regexp.MustCompile(`\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}`)
+
 // re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
 // 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
 func re2Pattern(p string) (string, bool) {
@@ -99,7 +105,7 @@ func normalizeModelName(obj map[string]any) {
 // 导出入口不注入 prompt_cache_key（保持既有公开语义）；生产路径由
 // client.prepareBody 调用 prepareBodyOpt 并传入 cache 参数。
 func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "")
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "", "")
 	return body, eff
 }
 
@@ -109,7 +115,7 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 // realm 用于 thinking.model_defaults 的 "realm:model" 精确匹配；policy 为 nil
 // 或未启用时与 …Caps 完全一致。
 func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "")
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "", "")
 	return body, eff
 }
 
@@ -120,7 +126,7 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //   - requested 在 injectThinking 之前抓取，因此不含网关补的默认档——它回答
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
-func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID string) ([]byte, string, string) {
+func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -221,14 +227,15 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 		}
 		// tools 是客户端自带的能力声明，描述由客户端作者撰写，同样会带身份句
 		// （上游 issue：只洗 messages 时整段工具描述原样出站）。issue #395 同类。
-		sanitizeTools(obj["tools"], brandGlobal)
+		// 不看 brandGlobal：工具描述不是用户发言，identity 档下也要洗（issue #337）。
+		sanitizeTools(obj["tools"])
 	}
 	if msgs, ok := obj["messages"].([]any); ok {
 		guardEmptyTextParts(msgs)
 	}
 	// 会话轮级字段（issue #51）：本轮已解析好的 map 就地补，与本函数的序列化合并；
 	// 旧实现是在 prepared body 上再 Unmarshal+Marshal 一次（100~500KB 的整树往返）。
-	injectConversationFieldsObj(obj, convReqID)
+	injectConversationFieldsObj(obj, convReqID, traceID)
 	// prompt_cache_key：与 body 改写共用同一次 map，避免再 Unmarshal/Marshal 一遍。
 	if injectCache {
 		if key, ok := promptCacheKeyFor(obj, cacheUID, cacheConversation); ok {
@@ -1020,12 +1027,14 @@ func normalizeSchemaTree(node any) {
 		//     issue #276：REA 6.9.0 给每个路径字段挂 ^[^\uD800-\uDFFF]*$，上游按 RE2
 		//     解析 → 400/11129「tools 不合规」，整个 tools 请求被拒，客户端所有工具都用
 		//     不了。译完仍编不过（混了别的 RE2 不认的语法）就丢掉这个 pattern：丢它只是
-		//     放宽一条本地正则，留着等于让整包工具被上游否掉。
+		//     放宽一条本地正则，留着等于让整包工具被上游否掉。issue #333：pattern 里引用 NUL
+		//     码位（\x{0} / \x00 / \u0000）时上游同样整包 11133 拒收，按同一口径丢弃。
 		if p, ok := n["pattern"].(string); ok {
 			if strings.Contains(p, `\_`) {
 				p = strings.ReplaceAll(p, `\_`, `_`)
 			}
-			if fixed, compiled := re2Pattern(p); compiled {
+			// NUL 引用（含译后的 \x{0}）与裸 NUL 字节一并按「编不过」处理（issue #333）。
+			if fixed, compiled := re2Pattern(p); compiled && !nulPattern.MatchString(fixed) && !strings.ContainsRune(fixed, 0) {
 				n["pattern"] = fixed
 			} else {
 				delete(n, "pattern")

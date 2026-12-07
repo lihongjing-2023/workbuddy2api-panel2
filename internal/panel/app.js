@@ -32,7 +32,7 @@ const restOpen = Object.create(null);
 let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let mdLocks = [], mdRecent = [];
 let reqFilter = { q: '', outcome: '' };
-let reqEntries = [];
+let logTab = 'events';
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
@@ -468,6 +468,11 @@ $('btnKey').onclick = async () => {
   } catch (e) { $('keyErr').hidden = false; }
 };
 $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnKey').click(); });
+// 输入框包在 <form> 里：不拦 submit 的话回车会触发浏览器原生提交（整页刷新），
+// 把刚输入的密钥和正在加载的面板状态一起丢掉。内联 onsubmit 在 CSP 下会被拦，
+// 所以在这里统一拦截。
+const keyForm = $('keyInput').form;
+if (keyForm) keyForm.addEventListener('submit', e => e.preventDefault());
 
 // 登出：api_key 是唯一凭据（服务端只做 VerifyBearer 比对，无会话无 cookie 可失效），
 // 所以"登出"= 清掉本机保存的密钥并重载——重载把内存里的定时器与已渲染数据一并清空，
@@ -479,8 +484,12 @@ $('btnLogout').onclick = () => {
 };
 
 /* ── 路由 ─────────────────────────────────────────────────────────── */
-const TITLES = { accounts: '账号池', proxies: '代理池', usage: '用量', packages: '积分构成', balhist: '余额趋势', taskscenter: '任务中心', models: '模型与档位', config: '配置', events: '请求事件日志', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射' };
+const TITLES = { accounts: '账号池', proxies: '代理池', usage: '用量', packages: '积分构成', balhist: '余额趋势', quotascan: '额度扫描', taskscenter: '任务中心', models: '模型与档位', config: '配置', events: '运行日志', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射' };
 function go(v) {
+  if (v === 'events') {
+    v = 'logs';
+    if (typeof setLogTab === 'function') setLogTab('events', false);
+  }
   navSet(false);
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -494,11 +503,11 @@ function go(v) {
   // 切到日志视图：本地窗口为空（首次）时全量拉一次；已有窗口则继续增量。
   // 注意**不要**在每次切视图时 resetLogWindow()——那会把增量游标清掉，下一轮
   // 又变成全量拉，白白丢掉增量带来的收益。
-  if (v === 'events') loadEvents();
-  if (v === 'logs') { if (!logRows.length) resetLogWindow(); loadLogs(); }
+  if (v === 'logs') { if (logTab === 'sys' && !logRows.length) resetLogWindow(); loadLogs(); }
   if (v === 'usage') loadUsage();
   if (v === 'packages') loadPackages();
   if (v === 'balhist') loadBalance();
+  if (v === 'quotascan') loadQuotaScan();
   if (v === 'taskscenter') {
     reattachQueueView();
     // 实时任务卡只在「进入本页」时启动一次；reattachQueueView 还会被 5s 全局轮询反复调用，
@@ -586,8 +595,7 @@ function renderAccounts(list) {
     }
     return;
   }
-  // 有总额度（credits_total）→ 进度条按自身 剩余/总额 百分比；旧数据无总额 → 退回池内最高=100%
-  const maxCred = Math.max(1, ...filtered.map(s => s.credits || 0));
+
   // 「探活」是冻结态专属动作，占独立槽位；整表没有冻结账号时连那一列都不占，
   // 否则中间会空出一条无意义的缝。判定式与行内 cool 同源（只看是否 > 0）。
   const nowF = Date.now();
@@ -644,19 +652,15 @@ function renderAccounts(list) {
     // enterpriseUnlimitedTotal）。此时剩余额度不参与展示，直接标「不限」。
     const unlimited = s.credits_total === -1;
     const cred = unlimited ? '不限'
-      : (s.credits == null ? '—' : (s.credits_total > 0 ? s.credits + '<span class="of">/' + s.credits_total + '</span>' : String(s.credits)));
-    const pct = unlimited ? 100
-      : (s.credits_total > 0
-        ? Math.min(100, Math.round((s.credits || 0) / s.credits_total * 100))
-        : Math.round((s.credits || 0) / maxCred * 100));
+      : (s.credits == null ? '—' : Number(s.credits).toLocaleString('zh-CN'));
     // 成本台账 tooltip（model_costs）：每模型实测单价（≤0 = 实测免费），运维据此
     // 看「为什么总选它」——免费号垄断 / 单价排序一眼可见。
     let credTip;
     if (unlimited) credTip = '企业版不限量（上游 limitNum=-1）';
-    else if (s.credits_total > 0) {
-      credTip = (s.enterprise ? '企业版剩余额度 ' : '剩余 ')
-        + s.credits + ' / ' + (s.enterprise ? '分配 ' : '总额 ') + s.credits_total + '（' + pct + '%）';
-    } else credTip = '积分（相对池内最高）';
+    else {
+      credTip = (s.enterprise ? '企业版可用额度 ' : '当前可用积分 ')
+        + (s.credits == null ? '—' : Number(s.credits).toLocaleString('zh-CN'));
+    }
     // 禁用号的 credits 是「当前可用量」= 0（见 pool.activeCredits），真实冻结快照在
     // credits_raw。行内仍显示 0（可用），但把快照放进 tooltip：否则运维看不到死号里
     // 还压着多少积分，误以为余额被清空了。
@@ -687,7 +691,7 @@ function renderAccounts(list) {
       '<td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm"><span class="nm-name" title="' + esc(rawWho) + '">' + nameHtml + '</span>' + tags + '</div><div class="id" title="uid: ' + esc(s.uid) + '">' + esc(short) + '</div>' + accountProxyHTML(s.uid) + '</td>' +
       '<td>' + tag + note + rateLimits + renewNote + '</td>' +
-      '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
+      '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
       '<td class="num">' + (s.in_flight || 0) + '</td>' +
       '<td class="num usage-cell" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
@@ -960,9 +964,20 @@ async function loadOverview(quiet) {
     $('sDisabled').textContent = d.disabled;
     // 暂停选号单列（issue #125）：它只关选号、照常签到保活，与禁用是两种状态。
     if ($('sPaused')) $('sPaused').textContent = d.paused == null ? '-' : d.paused;
-    const remSum = (d.accounts || []).reduce((a, s) => a + (s.credits || 0), 0);
-  const totSum = (d.accounts || []).reduce((a, s) => a + (s.credits_total || 0), 0);
-  $('sCredits').textContent = totSum > 0 ? remSum + ' / ' + totSum : remSum;
+    const creditSum = summarizeRealmCredits(d.accounts || []);
+    $('sCredits').textContent = formatRealmCreditVal(creditSum.total, true);
+    if ($('sCreditsExpBadge')) {
+      const badge = $('sCreditsExpBadge');
+      if (creditSum.total.exp7 > 0) {
+        badge.textContent = '7日内到期 ' + creditSum.total.exp7.toLocaleString('zh-CN');
+        badge.className = 'hero-pct ' + (creditSum.total.earliestDays === 0 ? 'bad' : 'warn');
+      } else {
+        badge.textContent = '7日内到期 0';
+        badge.className = 'hero-pct ok';
+      }
+    }
+    renderRealmCreditTile('sCreditsCn', 'sCreditsCnMeta', 'sCreditsCnExp', creditSum.cn);
+    renderRealmCreditTile('sCreditsGlobal', 'sCreditsGlobalMeta', 'sCreditsGlobalExp', creditSum.global);
     $('sSticky').textContent = d.sticky_sessions;
     // 今日救援次数（issue #273）：按类型拼在悬停提示里，卡片上只放合计。
     if ($('sRescue')) {
@@ -997,6 +1012,114 @@ async function loadOverview(quiet) {
     // 轮询（quiet）时也留痕：渲染异常被静默吞掉的表现就是「统计正常、表格空白」
     console.error('[panel] 首页刷新失败', e);
     if (!quiet) toast(e.message, 'err');
+  }
+}
+
+/* summarizeRealmCredits 按国内版（cn）与国际版（global）汇总当前可用积分与最近到期总量；
+   企业不限量账号（credits_total === -1）单独计数，不虚增数字。 */
+function summarizeRealmCredits(accounts, nowMs) {
+  const CST_OFF = 8 * 3600 * 1000;
+  const DAY_MS = 24 * 3600 * 1000;
+  const refMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const baseDate = new Date(refMs + CST_OFF).toISOString().slice(0, 10);
+  const baseMs = Date.parse(baseDate + 'T00:00:00+08:00');
+  const dayDiff = dateStr => {
+    const ms = Date.parse(dateStr + 'T00:00:00+08:00');
+    return Number.isFinite(ms) && Number.isFinite(baseMs) ? Math.round((ms - baseMs) / DAY_MS) : null;
+  };
+  const accBuckets = a => {
+    const raw = Array.isArray(a && a.credits_expiry_buckets) ? a.credits_expiry_buckets : [];
+    const out = [];
+    for (const b of raw) {
+      const date = String((b && b.date) || '').slice(0, 10);
+      const remain = Number((b && b.remain) || 0);
+      if (date && remain > 0) out.push({ date, remain });
+    }
+    if (out.length) return out;
+    const ms = a && a.credits_earliest_expiry ? Date.parse(a.credits_earliest_expiry) : NaN;
+    const remain = Number((a && a.credits_earliest_remaining) || 0);
+    if (Number.isFinite(ms) && remain > 0) {
+      return [{ date: new Date(ms + CST_OFF).toISOString().slice(0, 10), remain }];
+    }
+    return [];
+  };
+  const mk = () => ({ rem: 0, count: 0, unlimited: 0, exp7: 0, dayTotals: {}, earliestDate: '', earliestDays: null, earliestAmt: 0 });
+  const total = mk(), cn = mk(), global = mk();
+  for (const s of (accounts || [])) {
+    if (!s) continue;
+    const bucket = s.realm === 'global' ? global : cn;
+    const rem = Math.max(0, Number(s.credits) || 0);
+    const tot = Number(s.credits_total);
+    bucket.count += 1;
+    total.count += 1;
+    bucket.rem += rem;
+    total.rem += rem;
+    if (tot === -1) {
+      bucket.unlimited += 1;
+      total.unlimited += 1;
+    }
+    for (const b of accBuckets(s)) {
+      const days = dayDiff(b.date);
+      if (days === null || days < 0) continue;
+      bucket.dayTotals[b.date] = (bucket.dayTotals[b.date] || 0) + b.remain;
+      total.dayTotals[b.date] = (total.dayTotals[b.date] || 0) + b.remain;
+      if (days <= 7) {
+        bucket.exp7 += b.remain;
+        total.exp7 += b.remain;
+      }
+    }
+  }
+  const finalize = info => {
+    const dates = Object.keys(info.dayTotals).sort();
+    if (dates.length) {
+      info.earliestDate = dates[0];
+      info.earliestDays = dayDiff(dates[0]);
+      info.earliestAmt = info.dayTotals[dates[0]] || 0;
+    }
+    delete info.dayTotals;
+    return info;
+  };
+  return { total: finalize(total), cn: finalize(cn), global: finalize(global) };
+}
+
+function formatRealmCreditVal(info, zeroWhenEmpty) {
+  if (!info || !info.count) return zeroWhenEmpty ? '0' : '—';
+  const remStr = info.rem.toLocaleString('zh-CN');
+  if (info.unlimited > 0) return info.rem > 0 ? remStr + ' · 含不限量' : '不限量';
+  return remStr;
+}
+
+function formatRealmExpiry(info) {
+  if (!info || !info.count) return { text: '暂无账号', cls: '' };
+  if (info.exp7 > 0) {
+    const d = info.earliestDays;
+    const when = d === 0 ? '今日' : (d === 1 ? '明日' : (info.earliestDate ? info.earliestDate.slice(5) : d + '日后'));
+    const detail = info.earliestAmt > 0 && info.earliestAmt < info.exp7
+      ? '（' + when + ' ' + info.earliestAmt.toLocaleString('zh-CN') + '）'
+      : '（' + when + ' 到期）';
+    return {
+      text: '7日内到期 ' + info.exp7.toLocaleString('zh-CN') + detail,
+      cls: d === 0 ? 'bad' : 'warn',
+    };
+  }
+  return { text: '7日内到期 0', cls: '' };
+}
+
+function renderRealmCreditTile(valId, metaId, expId, info) {
+  if ($(valId)) $(valId).textContent = formatRealmCreditVal(info, false);
+  if ($(metaId)) {
+    if (!info || !info.count) {
+      $(metaId).textContent = '0 账号';
+    } else {
+      const parts = [info.count + ' 账号'];
+      if (info.unlimited > 0) parts.push('含 ' + info.unlimited + ' 不限量');
+      $(metaId).textContent = parts.join(' · ');
+    }
+  }
+  if ($(expId)) {
+    const exp = formatRealmExpiry(info);
+    $(expId).textContent = exp.text;
+    $(expId).className = 'rexp' + (exp.cls ? ' ' + exp.cls : '');
   }
 }
 
@@ -1452,6 +1575,9 @@ function mdRowHtml(m, pr) {
   const caps = [];
   if (m.tier) caps.push('<span class="tag warn" title="上游付费层级（' + esc(m.tier) + '）：切换模型前留意，免费账号可能调不通或排队靠后">' + esc(m.tier) + '</span>');
   if (m.image_generation) caps.push('<span class="tag ok">出图</span>');
+  // 付费变体（上游 ModelRateLimitCap.paidId，#310）：官方客户端把它并进免费那一行，
+  // 免费额度撞顶后按积分继续跑；/v1/models 不列它，这里必须让人看得见。
+  if (m.paid_variant_of) caps.push('<span class="tag warn" title="付费变体：' + esc(m.paid_variant_of) + ' 的免费额度撞顶后用它按积分继续跑（上游 ModelRateLimitCap 下发，官方客户端并进免费那一行）。不在 /v1/models 里，调用时直接点名这个 id">付费变体</span>');
   if (m.is_default) caps.push('<span class="tag ok">默认</span>');
   if (m.supports_tool_call) caps.push('<span class="tag warn">工具</span>');
   if (m.supports_images) caps.push('<span class="tag warn">视觉</span>');
@@ -1498,7 +1624,11 @@ function mdRowHtml(m, pr) {
   const vis = '<td class="vis"><label title="' + (m.hidden
       ? '当前不对下游暴露：客户端列表里看不到且点名调用会被拒绝；打开即恢复'
       : '当前对下游暴露：关闭后 /v1/models 不再列出该模型，点名调用直接拒绝') + '">' +
-    '<input type="checkbox" data-model-id="' + esc(m.id) + '"' + (m.hidden ? '' : ' checked') + '>可见</label></td>';
+    '<input type="checkbox" data-model-id="' + esc(m.id) + '"' + (m.hidden ? '' : ' checked') + '>可见</label>' +
+    // 单模型测试（issue #334）：钉在一个指定账号上发一条最小对话。
+    '<div style="margin-top:4px">' + (mdTestResults[m.id] || '') +
+    '<button class="xs ghost" type="button" data-test-id="' + esc(m.id) +
+    '" title="用指定账号发一条最小对话：只看这一次能不能通，不动选号/冷却/权重">测</button></div></td>';
   return '<tr' + (m.hidden ? ' class="md-off"' : '') + '><td class="mark" aria-hidden="true"><i></i></td><td class="who"' + tip + '><div class="nm"><span class="mid">' + esc(m.id) + '</span>' + mdAvailabilityTag(m) + '</div><div class="id">' + esc(m.name || '') + '</div>' + capHtml + '</td>' +
     '<td class="num">' + rateCell(m) + '</td>' + gw +
     '<td>' + (m.default_effort && !m.image_generation ? '<span class="tag ok">' + esc(m.default_effort) + '</span>' : '<span style="color:var(--ink-3)">—</span>') + '</td>' +
@@ -1506,6 +1636,10 @@ function mdRowHtml(m, pr) {
     '<td class="num">' + (m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—') + '</td>' +
     outCell(m, pr) + vis + '</tr>';
 }
+
+// mdTestResults 单模型测试的最近结果（模型 id → 一小段 HTML）。放在渲染数据里而不是
+// 直接改 DOM：表格每轮刷新都会重建行，直接写 DOM 的结果会被冲掉。
+let mdTestResults = {};
 
 function renderModels() {
   const tb = $('mdBody');
@@ -1564,6 +1698,60 @@ async function saveGatewayEffort(sel) {
   } finally { sel.disabled = false; }
 }
 
+// 行内「测」（issue #334）：点一下出「账号下拉 + 发」，选中的账号发一条最小对话。
+// 服务端是旁路观测——不动选号、冷却、权重，所以这次失败不会影响真实流量。
+$('mdBody').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button[data-test-id]');
+  if (!btn) return;
+  const id = btn.dataset.testId;
+  const cell = btn.closest('td.vis');
+  if (!cell || cell.querySelector('[data-test-pick]')) return;
+  let list = lastAccountsList || [];
+  if (!list.length) {
+    try { const o = await api('overview'); list = Array.isArray(o.accounts) ? o.accounts : []; }
+    catch (e) { toast('读取账号列表失败：' + e.message, 'err'); return; }
+    if (!list.length) { toast('号池为空，没有可测的账号', 'err'); return; }
+  }
+  const opts = list.map(s => '<option value="' + esc(s.uid) + '">' +
+    esc(s.nickname || String(s.uid).slice(0, 8)) +
+    '（' + (s.realm === 'global' ? '国际版' : '国内版') + (s.disabled ? '·停用' : '') + '）</option>').join('');
+  const box = document.createElement('div');
+  box.setAttribute('data-test-pick', '1');
+  box.style.marginTop = '4px';
+  box.innerHTML = '<select style="max-width:150px">' + opts + '</select> ' +
+    '<button class="xs primary" type="button" data-go="1">发</button> ' +
+    '<button class="xs ghost" type="button" data-cancel="1">取消</button>';
+  cell.insertBefore(box, btn);
+  const sel = box.querySelector('select');
+  box.querySelector('[data-cancel]').addEventListener('click', () => box.remove());
+  const go = box.querySelector('[data-go]');
+  go.addEventListener('click', async () => {
+    const who = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : sel.value;
+    go.disabled = true; go.textContent = '测试中…';
+    let r;
+    try {
+      r = await api('models/test', { method: 'POST', body: JSON.stringify({ uid: sel.value, model: id }) });
+    } catch (e) {
+      box.remove();
+      mdTestResults[id] = '<span class="id" style="color:var(--err)">✗ ' + esc(e.message || String(e)) + '</span>';
+      renderModels();
+      return;
+    }
+    box.remove();
+    // 结论直接用服务端给的三态：通了 / 额度满（给了重置时刻）/ 其它错误带原始回执。
+    const head = r.ok ? '✓ ' : (r.limited ? '⏳ 额度满 ' : '✗ ');
+    const bits = [(r.elapsed_ms / 1000).toFixed(1) + 's'];
+    if (r.reset_at) bits.push('重置 ' + fmtLocalDateTime(r.reset_at));
+    if (!r.ok && r.detail) bits.push(String(r.detail).slice(0, 60));
+    // 点了国际站的模型却选了国内站的号：上游必然 11102/11158，先点名，别让人以为是号坏了。
+    if (r.realm_mismatch) bits.push('号在' + (r.account_realm === 'global' ? '国际站' : '国内站'));
+    mdTestResults[id] = '<div class="id" style="color:' + (r.ok ? 'var(--ok)' : 'var(--err)') + '">' +
+      esc(head + bits.join(' · ')) + '</div><div class="id" style="color:var(--ink-3)">' + esc(who) + '</div>';
+    renderModels();
+    toast(r.ok ? '可用：' + id : '不可用：' + id + (r.detail ? '（' + r.detail + '）' : ''), r.ok ? 'ok' : 'err');
+  });
+});
+
 function resetModelFilter() {
   mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
   $('mdQ').value = ''; $('mdRealm').value = ''; $('mdCap').value = '';
@@ -1613,6 +1801,22 @@ $('logChips').addEventListener('click', ev => {
   document.querySelectorAll('#logChips .chip').forEach(c => c.classList.toggle('on', c === b));
   loadLogs();
 });
+function setLogTab(tab, reload = true) {
+  logTab = tab === 'errors' || tab === 'sys' ? tab : 'events';
+  const panes = { events: $('logPaneEvents'), errors: $('logPaneErrors'), sys: $('logPaneSys') };
+  for (const [k, el] of Object.entries(panes)) if (el) el.hidden = k !== logTab;
+  document.querySelectorAll('#logTabs button[data-ltab]').forEach(b => {
+    const on = b.dataset.ltab === logTab;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  if (logTab === 'sys' && !logRows.length) resetLogWindow();
+  if (reload) loadLogs();
+}
+if ($('logTabs')) $('logTabs').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-ltab]');
+  if (b) setLogTab(b.dataset.ltab, true);
+});
 // logLevel 日志行的颜色级别。先抹掉「空赋值」字段再判：
 // `claim_error=""`（值为空 = 这一项没有错误）里带 error 字样，裸匹配会把成功的任务行
 // 整行标红；非空赋值（`claim_error="task not completed"`）仍然照常标红。
@@ -1624,88 +1828,68 @@ function logLevel(text) {
 }
 
 async function loadLogs() {
-  const box = $('logBox');
-  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
-  const limit = ($('reqLimit') && $('reqLimit').value) || 100;
-  // 时间范围由归档侧过滤（不是前端筛已拉取的条目）：区间落在更早的时间段时，
-  // 「最近 N 条」里根本不会有那些记录，必须让服务端按时间取。
-  const rq = trangeQuery('reqRange', false);
-  rq.set('limit', limit);
   try {
-    // 归档是否开启要先知道，否则无法决定 request_metrics 要不要带 recent。
-    // 先拉指标（recent=0，不带那 100 条事件），再用它决定请求记录表的数据源。
-    const metrics = await api('request_metrics?recent=0').catch(() => ({}));
-    const archiveOn = !!(metrics && metrics.archive && metrics.archive.enabled);
-    // 运行日志：常态只传**新增行**（?since=），不再每 5 秒重拉 500 行。
-    // logRows 是本地累积的窗口（上限 LOG_ROWS_MAX）；首次加载/手动重载时全量拉
-    // （since 置空），之后走增量。
-    //
-    // 例外：切走很久再回来时，服务端环形缓冲（500 行）可能已经把中间的旧行
-    // 淘汰掉了——增量只会拿到「还在环里」的那部分，中间缺一段。因此游标超过
-    // LOG_CURSOR_MAX_AGE_MS 就退回全量拉（一次 90KB，换来不缺行）。
-    if (logCursorAt && (Date.now() - logCursorAt.getTime()) > LOG_CURSOR_MAX_AGE_MS) {
-      resetLogWindow();
+    if (logTab === 'events') {
+      await Promise.all([
+        api('request_metrics?recent=0').then(renderRequestMetrics).catch(() => renderRequestMetrics({})),
+        loadEvents(),
+      ]);
+      return;
     }
-    const lq = logSeq ? '?since_seq=' + logSeq : '';
-    const [d, requestRows, credit, errSum] = await Promise.all([
-      api('logs' + lq),
-      api('request_logs?' + rq.toString()).catch(() => ({ entries: [] })),
-      api('credit_history?limit=' + creditLimitValue()).catch(() => null),
-      api('error_summary').catch(() => null),
-    ]);
-    // 归档开启时以归档为准——「区间内没有记录」是一个真实结果，不能回落成内存里
-    // 的最近 100 条（那会把筛选条件之外、时间范围之外的请求显示出来）。
-    // 只有归档关闭时才回落到内存指标，保证没有归档的部署仍能看到最近请求；
-    // 此时才需要 recent（第一次拉指标时已经知道归档关了，重新取一次带 recent 的）。
-    // shortcut: 归档关闭时这是两次串行请求（默认 archive 开启，只有关掉才多一个 RTT），
-    // 要省就先让 overview 透出 archive.enabled、别为此单独打一次 request_metrics。
-    const recent = archiveOn
-      ? (requestRows.entries || [])
-      : ((await api('request_metrics').catch(() => ({}))).recent || []);
-    renderRequestMetrics(metrics, recent);
-    // 增量合并到本地窗口（增量拉到的行 append；全量拉到的行 replace）。
-    const incoming = d.entries || [];
-    if (logSeq) {
-      logRows = logRows.concat(incoming);
-      if (logRows.length > LOG_ROWS_MAX) logRows = logRows.slice(-LOG_ROWS_MAX);
-    } else {
-      logRows = incoming.slice(-LOG_ROWS_MAX);
+    if (logTab === 'errors') {
+      const errSum = await api('error_summary').catch(() => null);
+      renderErrorSummary(errSum);
+      return;
     }
-    // 下次增量的起点：**服务端给的单调节号 seq**，不是时间戳。
-    //
-    // 时间戳在这里靠不住：入环 TS 是 time.Now()，同一时钟刻度内的多次写入完全相同
-    // （Windows 实测 ~15.6ms 粒度，一次 Write 的多行、背靠背的 Write 都会撞）。
-    // 按「最后一条的 ts」推进游标时，同一刻度里排在它后面（或就是它自己）的行
-    // 永远满足「晚于 since」，于是每轮轮询都重复返回一次、游标再也不前进——
-    // 面板「运行日志」底部那行反复刷出来。JS 的 Date 还只有毫秒，把原始串换成
-    // Date 往返只会让重复更严重。
-    // seq 是环内单调递增的（淘汰不回退），`seq > logSeq` 精确表达「还有哪些没给过」。
-    for (const e of incoming) {
-      if (e && typeof e.seq === 'number' && e.seq > logSeq) logSeq = e.seq;
-    }
-    // logCursorAt 记的是「上次成功同步的时刻」，不是「上次出现新行的时刻」：
-    // 老化判断要回答的是「我离开多久没跟了」，与有没有新日志无关。空闲时也刷新，
-    // 否则静默期每 5 分钟就会误触发一次全量拉（90KB 白拉）。真正切走很久再回来时
-    // 轮询本来就停了，这里的值会自然变旧，届时照旧回落全量。
-    logCursorAt = new Date();
-    const entries = logRows.filter(e => logCh === 'all' || e.ch === logCh);
-    setHTML(box, entries.length
-      ? entries.map(e => {
-        const lvl = logLevel(e.text);
-        const t = e.ts ? new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-        const ch = logCh === 'all' ? '<i class="lch c-' + esc(e.ch) + '">' + ({ task: '任务', chat: '对话', sys: '系统' }[e.ch] || e.ch) + '</i>' : '';
-        return '<span class="ln' + lvl + '">' + ch + esc(t + ' ' + e.text) + '</span>';
-      }).join('')
-      : '<span style="color:var(--ink-3)">暂无日志</span>');
-    if (logPin && atEnd) box.scrollTop = box.scrollHeight;
-    const counts = {};
-    for (const e of logRows) counts[e.ch] = (counts[e.ch] || 0) + 1;
-    $('logNote').textContent = logCh === 'all'
-      ? '任务 ' + (counts.task || 0) + ' · 对话 ' + (counts.chat || 0) + ' · 系统 ' + (counts.sys || 0)
-      : (logCh === 'task' ? '任务' : logCh === 'chat' ? '对话' : '系统') + ' ' + entries.length + ' 行';
-    renderCreditHistory(credit);
-    renderErrorSummary(errSum);
+    await loadSysLogs();
+    if ($('creditHistDetails')?.open) await loadCreditHistory();
   } catch (e) { /* 概览已提示 */ }
+}
+
+async function loadSysLogs() {
+  const box = $('logBox');
+  if (!box) return;
+  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+  // 运行日志：常态只传**新增行**（?since=），不再每 5 秒重拉 500 行。
+  // logRows 是本地累积的窗口（上限 LOG_ROWS_MAX）；首次加载/手动重载时全量拉
+  // （since 置空），之后走增量。
+  //
+  // 例外：切走很久再回来时，服务端环形缓冲（500 行）可能已经把中间的旧行
+  // 淘汰掉了——增量只会拿到「还在环里」的那部分，中间缺一段。因此游标超过
+  // LOG_CURSOR_MAX_AGE_MS 就退回全量拉（一次 90KB，换来不缺行）。
+  if (logCursorAt && (Date.now() - logCursorAt.getTime()) > LOG_CURSOR_MAX_AGE_MS) {
+    resetLogWindow();
+  }
+  const lq = logSeq ? '?since_seq=' + logSeq : '';
+  const d = await api('logs' + lq);
+  // 增量合并到本地窗口（增量拉到的行 append；全量拉到的行 replace）。
+  const incoming = d.entries || [];
+  if (logSeq) {
+    logRows = logRows.concat(incoming);
+    if (logRows.length > LOG_ROWS_MAX) logRows = logRows.slice(-LOG_ROWS_MAX);
+  } else {
+    logRows = incoming.slice(-LOG_ROWS_MAX);
+  }
+  // 下次增量的起点：**服务端给的单调节号 seq**，不是时间戳。
+  for (const e of incoming) {
+    if (e && typeof e.seq === 'number' && e.seq > logSeq) logSeq = e.seq;
+  }
+  logCursorAt = new Date();
+  const entries = logRows.filter(e => logCh === 'all' || e.ch === logCh);
+  setHTML(box, entries.length
+    ? entries.map(e => {
+      const lvl = logLevel(e.text);
+      const t = e.ts ? new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+      const ch = logCh === 'all' ? '<i class="lch c-' + esc(e.ch) + '">' + ({ task: '任务', chat: '对话', sys: '系统' }[e.ch] || e.ch) + '</i>' : '';
+      return '<span class="ln' + lvl + '">' + ch + esc(t + ' ' + e.text) + '</span>';
+    }).join('')
+    : '<span style="color:var(--ink-3)">暂无日志</span>');
+  if (logPin && atEnd) box.scrollTop = box.scrollHeight;
+  const counts = {};
+  for (const e of logRows) counts[e.ch] = (counts[e.ch] || 0) + 1;
+  $('logNote').textContent = logCh === 'all'
+    ? '任务 ' + (counts.task || 0) + ' · 对话 ' + (counts.chat || 0) + ' · 系统 ' + (counts.sys || 0)
+    : (logCh === 'task' ? '任务' : logCh === 'chat' ? '对话' : '系统') + ' ' + entries.length + ' 行';
 }
 
 /* 错误汇总（后端 /panel/api/error_summary 已聚合+排序）：只渲染，不在这里再算。
@@ -1720,6 +1904,12 @@ function renderErrorSummary(d) {
   } catch (e) { /* 隐私模式 / 无 localStorage：一律当未读，全部显示 */ }
   const isRead = r => readAt > 0 && r.last_unix > 0 && r.last_unix <= readAt;
   const readN = rows.filter(isRead).length;
+  const unreadN = rows.length - readN;
+  const tabBadge = $('errTabBadge');
+  if (tabBadge) {
+    tabBadge.textContent = String(unreadN);
+    tabBadge.hidden = unreadN <= 0;
+  }
   const show = hideRead ? rows.filter(r => !isRead(r)) : rows;
   $('errBody').innerHTML = show.length ? show.map(r =>
     '<tr class="' + (isRead(r) ? 'is-read ' : '') + (r.sev === 'bad' ? 'lv-e' : r.sev === 'warn' ? 'lv-w' : '') + '">' +
@@ -1741,23 +1931,20 @@ function renderErrorSummary(d) {
     : '—';
 }
 
-function renderRequestMetrics(m, entries) {
+function renderRequestMetrics(m) {
   m = m || {};
   const a = m.archive || {};
-  $('reqStats').innerHTML =
+  if ($('reqStats')) $('reqStats').innerHTML =
     usStat(fmtTok(m.completed), '已完成') +
     usStat(m.success_rate == null ? '—' : Number(m.success_rate).toFixed(1) + '%', '完成成功率') +
     usStat(m.http_success_rate == null ? '—' : Number(m.http_success_rate).toFixed(1) + '%', 'HTTP 成功率') +
     usStat(fmtMs(m.avg_duration_ms), '平均耗时') +
     usStat(String(m.in_flight || 0), '进行中') +
     usStat(fmtTok(a.files), '归档文件');
-  $('reqNote').textContent = a.enabled
+  if ($('reqNote')) $('reqNote').textContent = a.enabled
     ? 'JSONL 归档 ' + fmtBytes(a.bytes) + (a.dropped_writes ? ' · 丢弃 ' + a.dropped_writes + ' 条' : '') +
       (a.last_error ? ' · 错误：' + a.last_error : '')
     : '仅内存指标，JSONL 归档已关闭';
-
-  reqEntries = entries || [];
-  renderRequestTable();
 }
 
 /* ── 积分历史（每次真实查到余额与上次比对，变动即留痕）─────────────────
@@ -1775,9 +1962,6 @@ function creditDeltaText(delta) {
 function creditTimeText(e) {
   if (!e || !e.time) return '—';
   const d = new Date(e.time);
-  // 正常链路 time 由 Go 的 time.Time 序列化，恒为 RFC3339；这里挡的是手工改文件/
-  // 将来换格式等脏数据——toLocaleTimeString 遇到非法日期不抛异常，只会渲染出
-  // "Invalid Date" 这种没意义的字样。
   return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('zh-CN', { hour12: false });
 }
 function creditAccountText(e) {
@@ -1856,18 +2040,6 @@ function reqOutcomeTag(e) {
   return '<span class="tag ' + cls + '">' + esc(String(e && e.status || '—') + ' ' + label) + '</span>';
 }
 
-function reqTokenCell(e) {
-  const total = Number(e && e.total_tokens || 0) ||
-    (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
-  return total ? fmtTok(total) : '—';
-}
-
-function reqCreditCell(e) {
-  if (!e || !e.credit_known) return '<span class="muted">—</span>';
-  const v = Number(e.credit);
-  return Number.isFinite(v) ? trimFixed(v.toFixed(2)) : '<span class="muted">—</span>';
-}
-
 /* reqModelText 请求记录模型列：请求模型与降级后实际模型是两个不同模型（计价/能力
    都不同，2026-10-25 实案），显示成 requested->effective；未降级保持单值旧格式。 */
 function reqModelText(e) {
@@ -1877,59 +2049,74 @@ function reqModelText(e) {
   return eff && eff !== m ? m + '->' + eff : m;
 }
 
-/* renderRequestTable 渲染请求记录表。来源列是这一版的重点：IP 用等宽字体方便扫，
-   UA 单行截断（完整值在 title 里，行本身用 requestLogText 作 tooltip）。 */
-function renderRequestTable() {
-  const list = reqEntries.filter(e => reqMatch(e));
-  const tb = $('reqBody');
-  if (!tb) return;
-  setHTML(tb, list.map(e => {
-    const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
-    const ip = e && e.client_ip ? e.client_ip : '';
-    const ua = e && e.user_agent ? e.user_agent : '';
-    const rid = e && e.request_id ? e.request_id : '';
-    return '<tr title="' + esc(requestLogText(e)) + '">' +
-      '<td class="num">' + esc(when) + '</td>' +
-      '<td>' + reqOutcomeTag(e) + '</td>' +
-      '<td>' + esc(reqModelText(e)) + '</td>' +
-      '<td>' + esc(e && e.account || '—') + '</td>' +
-      '<td>' + (ip ? '<span class="clip ip" title="' + esc(ip) + '">' + esc(ip) + '</span>' : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (ua ? '<span class="clip" title="' + esc(ua) + '">' + esc(ua) + '</span>' : '<span class="muted">—</span>') + '</td>' +
-      '<td class="num">' + fmtMs(e && e.duration_ms) + '</td>' +
-      '<td class="num">' + reqTokenCell(e) + '</td>' +
-      '<td class="num">' + reqCreditCell(e) + '</td>' +
-      '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
-      '</tr>';
-  }).join('') || '<tr><td colspan="10" class="empty">' +
-      (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '暂无请求记录') + '</td></tr>');
+/* ── 请求记录 CSV 导出 ───────────────────────────────────────────────
+   导出的是**当前筛选后的列表**（与表格可见行一致，受「最近 N 条」上限），
+   不是归档全量；转义与公式注入防护口径同 kiro2cc 的 usage CSV 导出。 */
+/* 列名 time_local：时间按浏览器本地时区输出（与表格、文件名时间戳同口径），
+   不是 RFC3339 带 offset 的 UTC 时间；导出后跨机分析需自行换算。 */
+const REQ_CSV_HEADER = ['time_local', 'result', 'model', 'account', 'client_ip', 'user_agent', 'duration_ms', 'total_tokens', 'credit', 'request_id'];
 
-  const filtered = list.length !== reqEntries.length;
-  // 归档里的旧条目没有来源字段（该功能上线前写入）：这时提示开关/历史原因，
-  // 而不是让人以为筛选坏了。
-  const hasSource = reqEntries.some(e => e && (e.client_ip || e.user_agent));
-  $('reqCount').textContent = !reqEntries.length ? ''
-    : (filtered ? '命中 ' + list.length + ' / ' + reqEntries.length + ' 条' : reqEntries.length + ' 条') +
-      (hasSource ? '' : ' · 来源未记录');
-  $('reqCount').className = (filtered || !hasSource) ? 'note src-off' : 'note';
+/* reqCsvField RFC 4180 字段转义。guardFormula 用于模型 / UA / 账号这类来自客户端或
+   上游的文本：以 = + - @ 或制表/回车开头时前置单引号，避免被 Excel / WPS 当公式执行。 */
+function reqCsvField(value, guardFormula) {
+  const s = String(value == null ? '' : value);
+  const guard = guardFormula && /^[=+\-@\t\r]/.test(s);
+  if (!guard && !/[",\r\n]/.test(s)) return s;
+  return '"' + (guard ? "'" : '') + s.replace(/"/g, '""') + '"';
 }
 
-/* 请求记录筛选控件。搜索框防抖 150ms：最多 1000 行重渲染，不必每键一次。
-   这段顶层绑定放在 requestLogText 之前，是为了让"纯函数切片"式前端测试
-   （slice requestLogText → fmtBytes）只拿到无副作用的格式化函数。 */
+function reqCsvTime(iso) {
+  const d = new Date(iso || '');
+  if (isNaN(d.getTime())) return '';
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+    p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function reqCsvText(rows) {
+  const lines = [REQ_CSV_HEADER.join(',')];
+  const labels = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
+  for (const e of rows || []) {
+    const model = (e && e.model) || '';
+    const eff = (e && e.model_eff) || '';
+    const outcome = (e && e.outcome) || '';
+    // status 为 0（归档旧行缺字段）时仍保留 outcome 标签，与表格 reqOutcomeTag 同口径。
+    const resultLabel = labels[outcome] || outcome;
+    const total = Number(e && e.total_tokens || 0) ||
+      (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
+    lines.push([
+      reqCsvField(reqCsvTime(e && e.time), false),
+      reqCsvField(e && e.status ? String(e.status) + ' ' + resultLabel : resultLabel, false),
+      reqCsvField(!model ? '' : (eff && eff !== model ? model + '->' + eff : model), true),
+      reqCsvField(e && e.account, true),
+      reqCsvField(e && e.client_ip, true),
+      reqCsvField(e && e.user_agent, true),
+      reqCsvField(e && e.duration_ms == null ? '' : e.duration_ms, false),
+      reqCsvField(total, false),
+      reqCsvField(e && e.credit_known ? e.credit : '', false),
+      reqCsvField(e && e.request_id, true),
+    ].join(','));
+  }
+  // BOM 让 Excel 按 UTF-8 识别中文；CRLF 是 RFC 4180 的换行。
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+/* renderRequestTable（已与请求事件表合并；保留此锚点注释以兼容 CSV 导出切片测试）*/
 let reqQTimer = null;
 if ($('reqQ')) $('reqQ').oninput = () => {
   clearTimeout(reqQTimer);
-  reqQTimer = setTimeout(() => { reqFilter.q = $('reqQ').value.trim(); renderRequestTable(); }, 150);
+  reqQTimer = setTimeout(() => { reqFilter.q = $('reqQ').value.trim(); renderEventTable(); }, 150);
 };
-if ($('reqOutcome')) $('reqOutcome').onchange = () => {
-  reqFilter.outcome = $('reqOutcome').value;
-  renderRequestTable();
-};
-if ($('reqLimit')) $('reqLimit').onchange = loadLogs;
-if ($('btnReqReload')) $('btnReqReload').onclick = () => { resetLogWindow(); loadLogs(); };
-// 时间范围：默认「全部历史」——请求记录页的历史行为就是"取最近 N 条"，
-// 加一个默认收窄的区间会让打开页面时看到的条数凭空变少。
 if ($('reqRange')) trangeBind('reqRange', loadLogs, '0');
+if ($('btnReqCsv')) $('btnReqCsv').onclick = () => {
+  if (!eventRows.length) { toast('当前列表没有可导出的请求事件', 'err'); return; }
+  // 复用模型限流导出的 blob 下载助手（函数声明提升，定义在文件后部不影响）。
+  mrlDownload('request-logs-' + mrlStamp() + '.csv', reqCsvText(eventRows), 'text/csv;charset=utf-8');
+  toast('已导出 ' + eventRows.length + ' 条', 'ok');
+};
+if ($('creditHistDetails')) $('creditHistDetails').addEventListener('toggle', () => {
+  if ($('creditHistDetails').open) loadCreditHistory();
+});
 if ($('creditLimit')) $('creditLimit').onchange = loadCreditHistory;
 if ($('btnCreditReload')) $('btnCreditReload').onclick = loadCreditHistory;
 
@@ -2007,7 +2194,7 @@ $('btnLogPin').onclick = () => {
 $('btnErrRead').onclick = () => {
   try { localStorage.setItem('wb2api.errReadAt', String(Math.floor(Date.now() / 1000))); }
   catch (e) { toast('本机存储不可用，标为已读未生效', 'err'); return; }
-  loadOverview(true);
+  api('error_summary').then(renderErrorSummary).catch(() => {});
 };
 $('btnErrHideRead').onclick = () => {
   let on = false;
@@ -2016,7 +2203,7 @@ $('btnErrHideRead').onclick = () => {
     localStorage.setItem('wb2api.errHideRead', on ? '0' : '1');
   } catch (e) { /* 隐私模式：翻转无效，下次渲染仍读不到标记 */ }
   $('btnErrHideRead').textContent = '隐藏已读：' + (on ? '关' : '开');
-  loadOverview(true);
+  api('error_summary').then(renderErrorSummary).catch(() => {});
 };
 try {
   if (localStorage.getItem('wb2api.errHideRead') === '1') $('btnErrHideRead').textContent = '隐藏已读：开';
@@ -2075,6 +2262,7 @@ const CFG_MAP = {
   models_hidden: ['models', 'hidden'],
   models_allowed: ['models', 'allowed'],
   models_aliases: ['models', 'aliases'],
+  models_bare_realm: ['models', 'bare_realm'],
   thinking_enabled: ['thinking', 'enabled'],
   thinking_default_effort: ['thinking', 'default_effort'],
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
@@ -2091,7 +2279,7 @@ const CFG_MAP = {
  * 刻意不含 api_key：清空它 = 关闭整个鉴权，误触代价是网关变成无鉴权公开服务。
  * 该字段（以及提示文案"留空 = 不鉴权"与现状不符的问题）单独处理。
  */
-const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base']);
+const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm']);
 
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
@@ -2638,11 +2826,6 @@ function startPolling() {
 function start() {
   loadOverview(true);
   startPolling();
-  checkAuthGate();
-}
-async function checkAuthGate() {
-  try { await api('overview'); }
-  catch (e) { if (String(e.message).includes('密钥') || String(e.message).includes('api_key')) return; }
 }
 start();
 
@@ -5759,14 +5942,21 @@ let eventRows = [];
 async function loadEvents() {
   const tb = $('eventTableBody');
   const limit = ($('eventFilterLimit') && $('eventFilterLimit').value) || 100;
+  let query = 'limit=' + limit;
+  if (typeof trangeQuery === 'function') {
+    const rq = trangeQuery('reqRange', false);
+    rq.set('limit', limit);
+    query = rq.toString();
+  }
   try {
-    const res = await api('request_logs?limit=' + limit);
+    const res = await api('request_logs?' + query);
     rawEventsData = res.entries || [];
     populateEventFilterOptions(rawEventsData);
     renderEventTable();
   } catch (err) {
     // 不能把失败渲染成「共 0 条事件」——归档没开和查询出错是两回事，用户得知道是哪种。
     rawEventsData = [];
+    eventRows = [];
     if ($('eventBadge')) $('eventBadge').textContent = '读取失败';
     if (tb) setHTML(tb, '<tr><td colspan="13" style="text-align:center;padding:20px;color:var(--err);">' +
       (err.status === 501 ? '请求归档未开启，事件日志不可用' : '读取失败: ' + esc(err.message || String(err))) + '</td></tr>');
@@ -5809,17 +5999,17 @@ function renderEventTable() {
     if (statusFilter === 'success' && !(e.ok || (e.status >= 200 && e.status < 300))) return false;
     if (statusFilter === '429' && e.status !== 429) return false;
     if (statusFilter === 'error' && (e.ok || (e.status >= 200 && e.status < 300))) return false;
+    if (typeof reqMatch === 'function' && typeof reqFilter !== 'undefined' && reqFilter && reqFilter.q && !reqMatch(e, { q: reqFilter.q, outcome: '' })) return false;
     return true;
   });
 
   if ($('eventBadge')) $('eventBadge').textContent = '共 ' + filtered.length + ' 条事件';
 
+  eventRows = filtered;
   if (!filtered.length) {
     setHTML(tb, '<tr><td colspan="13" style="text-align:center;padding:30px;color:var(--ink-3);">没有符合筛选条件的请求事件</td></tr>');
     return;
   }
-
-  eventRows = filtered;
   const html = filtered.map((e, i) => {
     const d = new Date(e.time);
     const tStr = isNaN(d) ? '-' : (String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0'));
@@ -5827,7 +6017,13 @@ function renderEventTable() {
 
     const acctRaw = e.account || '-';
     const acctClean = acctRaw.replace(/\([^)]*\)/, '');
-    const mName = e.model || '-';
+    const mName = typeof reqModelText === 'function' ? reqModelText(e) : (e.model || '-');
+    // 落在哪个域：同名模型两域都有，裸名/前缀/映射改道后「这个请求到底打到了谁」只有
+    // realm 能答（issue #320 让用户看这一列，结果表里根本没有）。老归档行没有这个键，
+    // 不给标签也不臆测。国内版是常态，但仍标出来——不然「没标签」既可能是 cn 也可能是
+    // 升级前的行，用户没法区分。
+    const realmTag = e.realm === 'global' ? '<span class="realm-tag">国际版</span>'
+      : (e.realm ? '<span class="realm-tag">国内版</span>' : '');
     const effort = e.reasoning_effort || '';
     // 旧归档行没有这个键（不知道客户端发了什么）；新行恒有（空串 = 确认没发）。
     const hasEffortReq = 'reasoning_effort_requested' in e;
@@ -5856,6 +6052,14 @@ function renderEventTable() {
     const pTok = formatEventNum(e.prompt_tokens || 0);
     const cTok = formatEventNum(e.completion_tokens || 0);
     const thinkTok = e.reasoning_tokens > 0 ? ('<span class="tok-think" title="思考 Token">🧠 ' + formatEventNum(e.reasoning_tokens) + '</span>') : '';
+    let creditTag = '';
+    if (e && e.credit_known) {
+      const cv = Number(e.credit);
+      if (Number.isFinite(cv)) {
+        const cStr = typeof trimFixed === 'function' ? trimFixed(cv.toFixed(2)) : String(Number(cv.toFixed(2)));
+        creditTag = '<span class="tok-credit" title="实测积分">' + esc(cStr) + ' 积分</span>';
+      }
+    }
 
     const cHit = e.cache_hit_tokens || 0;
     const cMiss = e.cache_miss_tokens || 0;
@@ -5869,13 +6073,13 @@ function renderEventTable() {
     return '<tr data-ev="' + i + '"' + (e.context ? ' title="点击查看请求上下文"' : '') + '>' +
       '<td class="time-cell"><div class="t-time">' + esc(tStr) + '</div><div class="t-date">' + esc(dStr) + '</div></td>' +
       '<td><div class="acct-cell"><span class="acct-icon"></span><span title="' + esc(acctRaw) + '">' + esc(acctClean) + '</span></div></td>' +
-      '<td class="model-cell"><div class="m-name">' + esc(mName) + '</div></td>' +
+      '<td class="model-cell"><div class="m-name">' + esc(mName) + realmTag + '</div></td>' +
       '<td>' + eventEffortPill(effort, effortReq, hasEffortReq) + '</td>' +
       '<td>' + resTag + '</td>' +
       '<td><span class="req-tag">' + esc(reqProto) + '</span><div class="req-path-sub">' + esc(reqPath) + '</div></td>' +
       '<td><div class="metric-main">' + esc(durSec) + '</div><div class="metric-sub">' + esc(ttfbSec) + '</div></td>' +
       '<td><div class="metric-main">' + esc(tpsStr) + '</div></td>' +
-      '<td class="token-cell"><div class="tok-total">' + esc(totTok) + '</div><div class="token-breakdown"><div class="token-breakdown-row"><span class="tok-in">↑ ' + esc(pTok) + '</span></div><div class="token-breakdown-row"><span class="tok-out">↓ ' + esc(cTok) + '</span> ' + thinkTok + '</div></div></td>' +
+      '<td class="token-cell"><div class="tok-total">' + esc(totTok) + creditTag + '</div><div class="token-breakdown"><div class="token-breakdown-row"><span class="tok-in">↑ ' + esc(pTok) + '</span></div><div class="token-breakdown-row"><span class="tok-out">↓ ' + esc(cTok) + '</span> ' + thinkTok + '</div></div></td>' +
       '<td class="cache-cell"><div class="cache-rate">' + esc(cRate) + '</div><div class="cache-breakdown"><div><span class="cache-hit">命中 ' + esc(formatEventNum(cHit)) + '</span></div><div><span class="cache-miss">未命中 ' + esc(formatEventNum(cMiss)) + '</span></div></div></td>' +
       '<td><span class="executor-name">' + esc(exec) + '</span></td>' +
       '<td><code class="ip-mono">' + esc(ip) + '</code></td>' +
@@ -5985,6 +6189,8 @@ if ($('btnEventClearFilters')) $('btnEventClearFilters').onclick = () => {
   if ($('eventFilterModel')) $('eventFilterModel').value = '';
   if ($('eventFilterAccount')) $('eventFilterAccount').value = '';
   if ($('eventFilterStatus')) $('eventFilterStatus').value = '';
+  if ($('reqQ')) $('reqQ').value = '';
+  if (typeof reqFilter !== 'undefined') reqFilter.q = '';
   // 记住的状态也是「筛选条件」的一部分（issue #160 引入的偏好）：只清下拉不清偏好，
   // 下次打开页面 / reload 时会把「错误」重新选回去，用户以为清除筛选没生效。
   // 模型 / 来源两项本来就不落盘（每次按归档重建选项），无需处理。
@@ -6005,8 +6211,10 @@ if ($('btnEventExport')) $('btnEventExport').onclick = () => {
 const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'] };
 function accountProxyHTML(uid) {
   if (!proxyData) return '';
+  const list = Array.isArray(proxyData.proxies) ? proxyData.proxies : [];
   const binding = proxyData.bindings?.[uid] || { mode: 'random' };
-  const selected = binding.mode === 'fixed' ? (proxyData.proxies || []).find(p => p.id === binding.proxy_id) : null;
+  if (!list.length && (!binding.mode || binding.mode === 'random')) return '';
+  const selected = binding.mode === 'fixed' ? list.find(p => p.id === binding.proxy_id) : null;
   return '<div class="account-proxy"><select aria-label="账号代理" data-proxy-uid="' + esc(uid) + '">' +
     '<option value="random"' + (binding.mode === 'random' ? ' selected' : '') + '>默认随机</option>' +
     '<option value="direct"' + (binding.mode === 'direct' ? ' selected' : '') + '>直连</option>' +
@@ -6654,6 +6862,7 @@ let mrlManualOnly = false;    // 仅看手动
 let mrlEditing = null;        // 弹窗正在编辑的行（null = 新增）
 let mrlFallback = {};         // GET model_limits 返回的 fallback 路由表
 
+
 // >>> modellimits-pure
 /* 纯渲染函数（不碰页面状态，node+vm 可以单独跑）：
    limitRowHtml / limitDetailHtml / chainHtml / policyPayload。 */
@@ -6700,18 +6909,37 @@ function mrlBarHtml(pct) {
   return '<div class="ml-bar' + (cls ? ' ' + cls : '') + '"><i style="width:' + p.toFixed(1) + '%"></i></div>';
 }
 
-function mrlStateTag(state) {
-  if (state === 'locked') return '<span class="tag bad">全部吃紧</span>';
-  if (state === 'partial') return '<span class="tag warn">部分吃紧</span>';
+function mrlStateTag(state, observe) {
+  if (observe) return '<span class="tag mute">仅观察</span>';
+  if (state === 'locked') return '<span class="tag bad">全部号满</span>';
+  if (state === 'partial') return '<span class="tag warn">部分号满</span>';
   return '<span class="tag ok">正常</span>';
 }
 
+function mrlAvailabilityTag(pv, observe) {
+  if (observe) return '<span class="tag mute">仅观察</span>';
+  const total = Number(pv.routable_accounts || 0);
+  const limited = Math.min(total, Math.max(0, Number(pv.limited_accounts || 0)));
+  if (!total) return '<span class="tag bad">无可用账号</span>';
+  const avail = Math.max(0, total - limited);
+  if (!avail) return '<span class="tag bad">0/' + total + ' 可用</span>';
+  if (limited > 0) return '<span class="tag warn">' + avail + '/' + total + ' 可用（' + limited + ' 满）</span>';
+  return '<span class="tag ok">' + avail + '/' + total + ' 可用</span>';
+}
+
 function mrlChainSourceLabel(src) {
-  if (src === 'manual') return '人工链';
+  if (src === 'manual') return '自定义链';
   if (src === 'fallback') return '路由表';
-  if (src === 'auto-zero') return '自动零倍率';
-  if (src === 'auto-cheap') return '自动兜底';
-  return '不降级';
+  if (src === 'auto-zero') return '免费优先';
+  if (src === 'auto-cheap') return '智能兜底';
+  return '直接 429';
+}
+
+function mrlChainModeLabel(mode) {
+  if (mode === 'fallback') return '用路由表兜底';
+  if (mode === 'zero') return '优先免费模型';
+  if (mode === 'auto') return '自动挑选';
+  return '不使用备用模型';
 }
 
 function mrlChainStepHtml(step) {
@@ -6723,12 +6951,13 @@ function mrlChainStepHtml(step) {
     (rate ? '<b>' + esc(rate) + '</b>' : '') + '</span>';
 }
 
-/* 降级链：箭头串；零倍率标「免费」，末尾带来源标签（人工链 / 路由表 / 自动）。 */
+/* 全满后兜底：直接 429，或一条带箭头的备用模型链；末尾标来源。 */
 function chainHtml(chain, source) {
   const list = Array.isArray(chain) ? chain.filter(Boolean) : [];
   const tag = source && source !== 'none' ? '<span class="src">' + esc(mrlChainSourceLabel(source)) + '</span>' : '';
-  if (!list.length) return '<span class="ml-chain"><span class="ml-dim">不降级</span>' + tag + '</span>';
-  return '<span class="ml-chain">' + list.map(mrlChainStepHtml).join('<span class="ar">→</span>') + tag + '</span>';
+  if (!list.length) return '<span class="ml-chain"><span class="tag mute">直接返回 429</span>' + tag + '</span>';
+  return '<span class="ml-chain"><span class="ar">→</span>' +
+    list.map(mrlChainStepHtml).join('<span class="ar">→</span>') + tag + '</span>';
 }
 
 /* 冷却时间按本机时区显示（后端给的是 RFC3339）。 */
@@ -6770,23 +6999,39 @@ function mrlRetryLabel(sec) {
 
 function limitRowHtml(row) {
   const r = row || {};
+  const observe = !!(typeof mrlView !== 'undefined' && mrlView && mrlView.policy && mrlView.policy.only_observe);
   const free = !!r.zero_rate;
   const rateCell = free
     ? '<span class="tag ok">免费</span>'
     : (r.has_rate && r.rate !== '' && r.rate != null ? '×' + esc(String(r.rate)) : '<span class="ml-dim">未知</span>');
-  const srcCell = r.source === 'manual' ? '<span class="tag warn">手动</span>' : '<span class="tag mute">跟随上游</span>';
+  const srcCell = (r.source === 'manual'
+    ? '<span class="tag warn">手动</span>'
+    : '<span class="tag mute">跟随上游</span>') +
+    (observe ? ' <span class="tag mute">仅观察</span>' : '');
   const q = r.quota || {};
   const pool = r.pool || {};
   const quotaCell = '<span>' + esc(formatTokenCount(q.token_per_account)) + '</span>' +
     (q.inferred ? ' <span class="tag mute">推算</span>' : '');
   const poolCell = '<span>' + esc(formatTokenCount(pool.quota_tokens)) + '</span>' +
     mrlBarHtml(pool.pct) +
-    '<div class="ml-bar-k">已用 ' + esc(formatTokenCount(pool.used_tokens)) + ' · ' + mrlPctRaw(pool.pct).toFixed(1) + '%</div>';
-  const accCell = String(Number(r.routable_accounts || 0)) +
-    (Number(r.limited_accounts || 0) ? ' <span class="tag warn">吃紧 ' + String(Number(r.limited_accounts || 0)) + '</span>' : '');
+    '<div class="ml-bar-k">已用 ' + esc(formatTokenCount(pool.used_tokens)) +
+      ' · 剩 ' + esc(formatTokenCount(pool.remaining_tokens)) +
+      ' · ' + mrlPctRaw(pool.pct).toFixed(1) + '%</div>';
+  const routable = Number(r.routable_accounts || 0);
+  const limited = Math.min(routable, Number(r.limited_accounts || 0));
+  const avail = Math.max(0, routable - limited);
+  const full = routable > 0 && avail === 0;
+  const state = observe ? '<span class="tag mute">仅观察</span>'
+    : full ? '<span class="tag bad">全部号满</span>'
+    : (limited > 0 || r.limit_state === 'partial') ? '<span class="tag warn">部分号满</span>'
+    : '<span class="tag ok">正常</span>';
   const qReset = mrlClockLabel(r.quota_reset_at);
   const retry = mrlRetryLabel(r.retry_after_sec);
-  const stateCell = mrlStateTag(r.limit_state) + (r.degrading ? ' <span class="tag mute">降级中</span>' : '') +
+  const orderLabel = r.limit_order === 'model_first' ? '先换模型' : '先换号';
+  const accCell = '<div class="ml-avail"><b>' + String(avail) + '/' + String(routable) + '</b> 可用' +
+      (limited ? ' <span class="tag warn">' + String(limited) + ' 满</span>' : '') + '</div>' +
+    '<div class="ml-sub">' + state + '</div>' +
+    '<div class="ml-sub">模型限流：' + esc(orderLabel) + '</div>' +
     (qReset ? '<div class="ml-sub">最早滚出 ' + esc(qReset) + '</div>' : '') +
     (retry ? '<div class="ml-sub warn">' + esc(retry) + '</div>' : '');
   return '<tr data-key="' + esc(mrlKey(r)) + '">' +
@@ -6798,10 +7043,9 @@ function limitRowHtml(row) {
     '<td class="num">' + esc(mrlWindowLabel(r.window_sec || q.window_sec)) + '</td>' +
     '<td class="num">' + quotaCell + '</td>' +
     '<td>' + poolCell + '</td>' +
-    '<td class="num">' + esc(formatTokenCount(pool.remaining_tokens)) + '</td>' +
-    '<td class="num">' + accCell + '</td>' +
-    '<td>' + stateCell + '</td>' +
-    '<td>' + chainHtml(r.chain, r.chain_source) + '</td>' +
+    '<td>' + accCell + '</td>' +
+    '<td>' + chainHtml(r.chain, r.chain_source) +
+      (r.degrading ? ' <span class="tag mute">降级中</span>' : '') + '</td>' +
     '<td class="c-acts"><button class="xs" data-act="edit">设限</button></td>' +
   '</tr>';
 }
@@ -6839,10 +7083,40 @@ function limitDetailHtml(row, showAll) {
       ? '<button class="xs" data-acc="less">收起</button>'
       : '<button class="xs" data-acc="more">展开全部 ' + String(list.length) + ' 个</button>')
     : '';
-  return '<tr class="ml-det" data-det="' + esc(mrlKey(r)) + '"><td colspan="12">' + table +
+  return '<tr class="ml-det" data-det="' + esc(mrlKey(r)) + '"><td colspan="10">' + table +
     '<div class="ml-det-foot"><span class="hint">共 ' + String(list.length) + ' 个账号，其中吃紧 ' +
     String(Number(r.limited_accounts || 0)) + ' 个</span><span class="grow"></span>' + more +
     '</div></td></tr>';
+}
+
+/* 单号例外：每行 uid=token，忽略空行与注释；非法行直接丢弃，由后端校验兜底。 */
+function mrlAccountOverrides(text) {
+  const out = [];
+  String(text || '').split(/[\n,，]+/).forEach(line => {
+    const s = String(line || '').trim();
+    if (!s || s.startsWith('#')) return;
+    const i = s.indexOf('=');
+    if (i <= 0 || i === s.length - 1) return;
+    const uid = s.slice(0, i).trim();
+    const tok = Math.round(Number(s.slice(i + 1).trim()));
+    if (!uid || !Number.isFinite(tok) || tok <= 0) return;
+    out.push({ uid: uid, token_quota: tok });
+  });
+  return out;
+}
+
+/* 该行是否显式覆盖了 6004 顺序；没有覆盖时，弹窗显示「跟随全局」而不是把
+   当前生效值写成显式值（否则一次保存会把全局默认冻结在这一个模型上）。 */
+function mrlExplicitOrder(row) {
+  const p = (mrlView && mrlView.policy) || {};
+  const realm = String((row && row.realm) || '').toLowerCase();
+  const model = String((row && row.model) || '').toLowerCase();
+  for (const o of (p.overrides || [])) {
+    if (String(o.realm || '').toLowerCase() === realm && String(o.model || '').toLowerCase() === model) {
+      return o.limit_order || '';
+    }
+  }
+  return '';
 }
 
 /* 表单 → policy upsert 的 limit 体（预览与保存共用同一份口径）。 */
@@ -6854,15 +7128,20 @@ function policyPayload(f) {
     if (!Number.isFinite(n)) return min;
     return n < min ? min : n;
   };
+  const tok = Math.round(num(src.token_quota_per_account, 0));
+  const pct = Math.min(100, Math.round(num(src.token_quota_pct, 0)));
   return {
     realm: String(src.realm || '').trim(),
     model: String(src.model || '').trim(),
     source: src.source === 'manual' ? 'manual' : 'follow',
     window_sec: Math.round(num(src.window_sec, 0)),
-    token_quota_per_account: Math.round(num(src.token_quota_per_account, 0)),
+    token_quota_per_account: tok,
+    token_quota_pct: pct,
     credit_quota_per_account: num(src.credit_quota_per_account, 0),
     credit_quota_per_pool: num(src.credit_quota_per_pool, 0),
     on_hit: src.on_hit || 'degrade',
+    limit_order: src.limit_order || '',
+    account_overrides: mrlAccountOverrides(src.account_overrides),
     chain_mode: src.chain_mode || 'off',
     chain: chain,
     note: String(src.note || '').trim(),
@@ -6913,10 +7192,9 @@ function mrlSummaryCard(realm, s) {
     '<div class="ml-sc-hd"><span class="realm-tag">' + esc(mrlRealmLabel(realm)) + '</span>' +
       '<span class="ml-sc-nm">' + String(Number(sum.models || 0)) + ' 个模型</span></div>' +
     '<div class="ml-sc-gd">' +
-      mrlStatCell('账号', String(Number(sum.accounts || 0)), '') +
-      mrlStatCell('可路由', String(Number(sum.routable || 0)), '') +
+      mrlStatCell('可用 / 总账号', String(Number(sum.routable || 0)) + ' / ' + String(Number(sum.accounts || 0)), '') +
       mrlStatCell('剩余积分', mrlCredit(sum.credits), '') +
-      mrlStatCell('吃紧模型', String(limited), limited ? 'warn' : '') +
+      mrlStatCell('受限模型', String(limited), limited ? 'warn' : '') +
       mrlStatCell('降级中', String(degrading), degrading ? 'warn' : '') +
       mrlStatCell('模型数', String(Number(sum.models || 0)), '') +
     '</div></div>';
@@ -6933,9 +7211,9 @@ function mrlTotalsCard(t) {
     '<div class="ml-sc-gd">' +
       mrlStatCell('窗口 tokens', formatTokenCount(tot.tokens), '') +
       mrlStatCell('窗口请求', String(Number(tot.requests || 0)), '') +
-      mrlStatCell('吃紧模型', String(limited), limited ? 'warn' : '') +
+      mrlStatCell('受限模型', String(limited), limited ? 'warn' : '') +
       mrlStatCell('降级中模型', String(degrading), degrading ? 'warn' : '') +
-      mrlStatCell('账号 / 可路由', String(Number(tot.accounts || 0)) + ' / ' + String(Number(tot.routable || 0)), '') +
+      mrlStatCell('可用 / 总账号', String(Number(tot.routable || 0)) + ' / ' + String(Number(tot.accounts || 0)), '') +
       mrlStatCell('剩余积分', mrlCredit(tot.credits), '') +
     '</div></div>';
 }
@@ -6953,6 +7231,17 @@ function renderMrlSummary() {
 }
 
 /* 工具条：预设下拉与域过滤的选项跟着后端给的 View 走。 */
+function syncMrlMode() {
+  const box = $('mrlMode');
+  if (!box) return;
+  const observe = !!((mrlView && mrlView.policy && mrlView.policy.only_observe));
+  box.querySelectorAll('button[data-mode]').forEach(btn => {
+    const on = (btn.dataset.mode === 'observe') === observe;
+    btn.classList.toggle('on', on);
+    btn.classList.toggle('observe', on && observe);
+  });
+}
+
 function syncMrlPresets() {
   const sel = $('mrlPreset');
   if (!sel) return;
@@ -6964,6 +7253,13 @@ function syncMrlPresets() {
   sel.value = cur;
   const hit = presets.find(p => String(p.id) === cur);
   sel.title = hit && hit.note ? String(hit.note) : '';
+}
+
+function syncMrlOrder() {
+  const sel = $('mrlOrder');
+  if (!sel) return;
+  const def = ((mrlView && mrlView.policy && mrlView.policy.default) || {}).limit_order || 'account_first';
+  sel.value = def === 'model_first' ? 'model_first' : 'account_first';
 }
 
 function syncMrlRealmOptions() {
@@ -7007,7 +7303,7 @@ function renderMrlRows() {
   if (!tb) return;
   const total = ((mrlView && mrlView.rows) || []).length;
   if (!mrlView) {
-    tb.innerHTML = '<tr><td colspan="12"><div class="empty"><div class="big">还没有数据</div>后端还没返回限流视图</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">还没有数据</div>后端还没返回限流视图</div></td></tr>';
     return;
   }
   mrlRows = mrlFilteredRows();
@@ -7015,7 +7311,7 @@ function renderMrlRows() {
   $('mrlTblNote').textContent = (mrlRows.length === total ? String(total) + ' 个模型' : String(mrlRows.length) + ' / ' + String(total) + ' 个模型') +
     (gen ? ' · 生成于 ' + gen : '');
   if (!mrlRows.length) {
-    tb.innerHTML = '<tr><td colspan="12"><div class="empty"><div class="big">没有匹配的模型</div>换个筛选条件，或点「刷新」重新取一次</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">没有匹配的模型</div>换个筛选条件，或点「刷新」重新取一次</div></td></tr>';
     return;
   }
   tb.innerHTML = mrlRows.map(row => {
@@ -7030,17 +7326,19 @@ function renderMrlFoot() {
   const parts = [];
   const fb = mrlFallback || {};
   const keys = Object.keys(fb);
-  if (keys.length) parts.push('降级路由表：' + keys.map(k => k + ' → ' + fb[k]).join('，'));
+  if (keys.length) parts.push('备用模型路由表：' + keys.map(k => k + ' → ' + fb[k]).join('，'));
   const notes = (mrlView && mrlView.notes) || [];
   notes.forEach(n => parts.push(String(n)));
   // 口径说明常驻脚注：窗口边界与额度恢复不是一回事，不写清楚就会被读成「到点就有额度」。
-  parts.push('窗口口径：窗口按整点小时桶近似；quota_reset_at 是「最早有多少额度滚出窗口」的时刻，不等于额度到点恢复（上游窗口从该号该模型第一次请求起算，滚动 24h）');
+  parts.push('窗口口径：按整点小时桶近似；「最早滚出时间」只表示最早有多少额度离开窗口，不等于到点就恢复（上游从该号该模型第一次请求起算，滚动 24 小时）');
   box.textContent = parts.join(' · ');
 }
 
 function applyMrlView(v) {
   mrlView = v || null;
+  syncMrlMode();
   syncMrlPresets();
+  syncMrlOrder();
   syncMrlRealmOptions();
   renderMrlSummary();
   renderMrlRows();
@@ -7050,12 +7348,12 @@ function applyMrlView(v) {
 /* 轮询时传 quiet=true：失败保留上一屏数字（闪成空态比过期数字更糟）。 */
 async function loadModelLimits(quiet) {
   const tb = $('mrlBody');
-  if (!quiet && !mrlView && tb) tb.innerHTML = '<tr><td colspan="12"><div class="empty"><div class="big">读取中…</div></div></td></tr>';
+  if (!quiet && !mrlView && tb) tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">读取中…</div></div></td></tr>';
   let d;
   try {
     d = await api('model_limits' + (quiet ? '' : '?refresh=1'));
   } catch (e) {
-    if (!quiet && tb) tb.innerHTML = '<tr><td colspan="12"><div class="empty"><div class="big">读取失败</div>' + esc(e.message) + '</div></td></tr>';
+    if (!quiet && tb) tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">读取失败</div>' + esc(e.message) + '</div></td></tr>';
     return;
   }
   mrlFallback = d.fallback || {};
@@ -7083,22 +7381,198 @@ function openMrlDlg(row) {
   const model = row ? String(row.model || '') : '';
   const found = mrlLimitOf(realm, model);
   const lim = found.limit || {};
-  $('mrlDlgTitle').textContent = row ? '设置限流 · ' + (row.model || '(整域)') : '新增限流';
-  $('mrlDlgSub').textContent = '这一行现在吃的是「' + found.scope + '」这层的设置；保存会写成「' +
-    realm + (model ? ' + ' + model : ' 整域') + '」这一层。';
+  $('mrlDlgTitle').textContent = row ? '设置额度与降级 · ' + (row.model || '(整域)') : '新增额度与降级';
+  $('mrlDlgSub').textContent = '当前继承「' + found.scope + '」；保存后只影响「' +
+    realm + (model ? ' + ' + model : ' 整域') + '」这一层。单账号配额 = 每个号各自上限；本模型号池总配额（积分）= 这个模型所有号合计。';
   $('mrlDlgRealm').value = realm;
   $('mrlDlgModel').value = model;
   $('mrlDlgSource').value = lim.source === 'manual' ? 'manual' : 'follow';
   $('mrlDlgOnHit').value = lim.on_hit || 'degrade';
-  $('mrlDlgChainMode').value = lim.chain_mode || 'off';
+  $('mrlDlgChainMode').value = lim.chain_mode || 'fallback';
+  $('mrlDlgOrder').value = mrlExplicitOrder(row);
   $('mrlDlgWindow').value = lim.window_sec ? String(lim.window_sec) : '86400';
   $('mrlDlgTok').value = lim.token_quota_per_account ? String(lim.token_quota_per_account) : '0';
+  $('mrlDlgTokPct').value = lim.token_quota_pct ? String(lim.token_quota_pct) : '0';
   $('mrlDlgCreditAcc').value = lim.credit_quota_per_account ? String(lim.credit_quota_per_account) : '0';
   $('mrlDlgCreditPool').value = lim.credit_quota_per_pool ? String(lim.credit_quota_per_pool) : '0';
   $('mrlDlgNote').value = lim.note || '';
   $('mrlDlgChain').value = (lim.chain || []).join('\n');
-  $('mrlPreview').innerHTML = '<div class="hint">点「预览」看这套设置会算成什么配额、走哪条链。</div>';
+  $('mrlDlgAccOverrides').value = (lim.account_overrides || []).map(o => String(o.uid || '') + '=' + String(o.token_quota || 0)).join('\n');
+  syncMrlDlgLinked();
+  renderMrlDraftPreview();
   $('mrlVeil').classList.add('on');
+}
+
+/* 全满选 429 = 不用备用模型：备用来源和手动链一起置灰，和后端 hold 语义一致。
+   6004 顺序仍保留：它决定“单个号被限流时先换号还是先换模型”，不是全满动作。 */
+function syncMrlDlgLinked() {
+  const chainMode = $('mrlDlgChainMode');
+  const chain = $('mrlDlgChain');
+  const hold = $('mrlDlgOnHit').value === 'hold';
+  const modeField = $('mrlDlgChainModeField');
+  const chainField = $('mrlDlgChainField');
+  if (hold) {
+    if (!chain.disabled) {
+      chain.dataset.holdValue = chain.value;
+      chain.value = '';
+    }
+    chain.disabled = true;
+    chain.placeholder = '已选 429，不使用备用模型';
+    chainMode.disabled = true;
+    if (modeField) modeField.classList.add('is-disabled');
+    if (chainField) chainField.classList.add('is-disabled');
+    const mf = $('mrlDlgOrderModelFirst');
+    if (mf) {
+      mf.disabled = true;
+      if ($('mrlDlgOrder').value === 'model_first') {
+        $('mrlDlgOrder').dataset.holdValue = 'model_first';
+        $('mrlDlgOrder').value = 'account_first';
+      }
+    }
+    $('mrlDlgChainModeHint').textContent = '已选择直接返回 429，因此不使用备用模型。';
+    $('mrlDlgChainHint').textContent = '已选 429，不使用备用模型。';
+    $('mrlDlgOrderHint').textContent = '429 不使用备用模型，6004 只能先换号。';
+    syncMrlSourceHint();
+    return;
+  }
+  if (chain.disabled && chain.dataset.holdValue != null) {
+    chain.value = chain.dataset.holdValue;
+    delete chain.dataset.holdValue;
+  }
+  chain.disabled = false;
+  chain.placeholder = '例如：deepseek-v4-flash, hy4flash-free';
+  chainMode.disabled = false;
+  const mf = $('mrlDlgOrderModelFirst');
+  if (mf) {
+    mf.disabled = false;
+    if ($('mrlDlgOrder').dataset.holdValue) {
+      $('mrlDlgOrder').value = $('mrlDlgOrder').dataset.holdValue;
+      delete $('mrlDlgOrder').dataset.holdValue;
+    }
+  }
+  if (modeField) modeField.classList.remove('is-disabled');
+  if (chainField) chainField.classList.remove('is-disabled');
+  $('mrlDlgOrderHint').textContent = '仅上游 6004 生效；本地配额到顶直接跳过该号。';
+  if (!chainMode.value || chainMode.value === 'off') chainMode.value = 'fallback';
+  syncMrlSourceHint();
+  syncMrlChainModeHint();
+  syncMrlChainHint();
+}
+
+function syncMrlSourceHint() {
+  const hint = $('mrlDlgSourceHint');
+  if (!hint) return;
+  const source = $('mrlDlgSource').value;
+  const pass = $('mrlDlgOnHit').value === 'passthrough';
+  if (source !== 'manual') {
+    hint.textContent = '只统计，不跳过账号，也不返回本地 429。';
+  } else if (pass) {
+    hint.textContent = '放行：本地不跳过任何号，也不返回本地 429；右侧「全满动作」不生效。';
+  } else {
+    hint.textContent = '启用后，超额号在选号前被跳过；所有号都满了，再执行右侧「当所有账号都不可用时」的动作。';
+  }
+}
+
+function syncMrlChainModeHint() {
+  const hint = $('mrlDlgChainModeHint');
+  if (!hint) return;
+  const mode = $('mrlDlgChainMode').value;
+  if (mode === 'fallback') {
+    hint.textContent = '用 config.json 的 pool.model_fallback 路由表；本页不提供编辑，自定义顺序优先。';
+  } else if (mode === 'zero') {
+    hint.textContent = '自动按倍率挑：优先 0 倍率（免费）模型，自定义顺序优先。';
+  } else if (mode === 'auto') {
+    hint.textContent = '自动按倍率挑：优先免费，其次最便宜的付费模型；自定义顺序优先。';
+  } else {
+    hint.textContent = '不使用备用模型；全满或 6004 无链时直接 429。';
+  }
+}
+
+function syncMrlChainHint() {
+  const hint = $('mrlDlgChainHint');
+  if (!hint) return;
+  const chainEl = $('mrlDlgChain');
+  if (chainEl.value.trim()) {
+    hint.textContent = '当前生效：自定义顺序；上面的「备用模型来源」不生效。';
+  } else {
+    hint.textContent = '逗号或换行分隔；留空就按上面的「备用模型来源」自动匹配。';
+  }
+}
+
+/* 本地草稿预览：不调后端，字段一改就更新；点「预览」时再用后端结果覆盖，
+   这样用户不用先保存也能看到「保存后会怎样」。 */
+function mrlRowOf(realm, model) {
+  const rows = (mrlView && mrlView.rows) || [];
+  return rows.find(r => String(r.realm || '') === String(realm || '') &&
+    String(r.model || '').toLowerCase() === String(model || '').toLowerCase()) || null;
+}
+
+function mrlDraftPreview() {
+  const f = readMrlForm();
+  const row = mrlRowOf(f.realm, f.model);
+  const routable = row ? Number(row.routable_accounts || 0) : 0;
+  const accounts = row && Array.isArray(row.accounts) ? row.accounts : [];
+  const tok = Math.max(0, Math.round(Number(f.token_quota_per_account || 0)));
+  const inferred = tok <= 0;
+  const pctIn = Math.min(100, Math.max(0, Math.round(Number(f.token_quota_pct || 0))));
+  let base = inferred
+    ? Number((row && row.quota && row.quota.token_per_account) || (f.realm === 'global' ? 100000000 : 200000000))
+    : tok;
+  const savedPct = Number((row && row.quota && row.quota.token_quota_pct) || 0);
+  if (inferred && savedPct > 0) base = Math.round(base * 100 / savedPct);
+  const per = pctIn > 0 ? Math.round(base * pctIn / 100) : base;
+  const ovs = {};
+  mrlAccountOverrides(f.account_overrides).forEach(o => { ovs[o.uid] = Number(o.token_quota || 0); });
+  let poolQuota = 0;
+  let overCount = 0;
+  let excluded = 0;
+  const hasOverrides = Object.keys(ovs).length > 0;
+  accounts.forEach(a => {
+    if (!a || !a.routable) return;
+    const q = ovs[a.uid] > 0 ? ovs[a.uid] : per;
+    if (ovs[a.uid] > 0) overCount++;
+    if (hasOverrides) poolQuota += q;
+    if (q > 0 && Number(a.tokens || 0) >= q) excluded++;
+  });
+  if (!hasOverrides) poolQuota = per * routable;
+  if (!poolQuota) poolQuota = per * routable;
+  const used = Number((row && row.pool && row.pool.used_tokens) || 0);
+  const pct = poolQuota > 0 ? used / poolQuota * 100 : 0;
+  const noFallback = f.on_hit === 'hold' || f.chain_mode === 'off';
+  const chain = noFallback ? [] : String(f.chain || '').split(/[\n,，]+/).map(s => s.trim()).filter(Boolean);
+  let chainSource = chain.length ? 'manual' : 'none';
+  let steps = chain.map(m => ({ model: m }));
+  if (!noFallback && !chain.length && f.chain_mode === 'fallback') {
+    const key = f.realm + ':' + f.model;
+    const target = (mrlFallback || {})[key] || (mrlFallback || {})[f.model];
+    if (target) { steps = [{ model: target }]; chainSource = 'fallback'; }
+  }
+  if (!noFallback && !chain.length && (f.chain_mode === 'auto' || f.chain_mode === 'zero') && row &&
+      Array.isArray(row.chain) && String(row.chain_source || '').startsWith('auto')) {
+    steps = row.chain;
+    chainSource = row.chain_source || 'auto';
+  }
+  let state = 'ok';
+  if (routable > 0 && excluded >= routable) state = 'locked';
+  else if (excluded > 0) state = 'partial';
+  return {
+    realm: f.realm, model: f.model, limit: {
+      source: f.source, on_hit: f.on_hit, chain_mode: f.chain_mode,
+      limit_order: f.limit_order, window_sec: Number(f.window_sec || 0),
+      token_quota_per_account: tok, token_quota_pct: pctIn,
+      account_overrides: Object.keys(ovs).map(uid => ({ uid: uid, token_quota: ovs[uid] })),
+    },
+    quota: { token_per_account: per, token_quota_pct: pctIn, inferred: inferred, window_sec: Number(f.window_sec || 0) },
+    pool: { quota_tokens: poolQuota, used_tokens: used, pct: pct },
+    routable_accounts: routable, limited_accounts: excluded, limit_state: state, limit_order: f.limit_order || 'account_first',
+    chain: steps, chain_source: chainSource, degrading: false, _overCount: overCount,
+  };
+}
+
+function renderMrlDraftPreview() {
+  const box = $('mrlPreview');
+  if (!box) return;
+  renderMrlPreview(mrlDraftPreview());
 }
 
 function readMrlForm() {
@@ -7108,8 +7582,11 @@ function readMrlForm() {
     source: $('mrlDlgSource').value,
     on_hit: $('mrlDlgOnHit').value,
     chain_mode: $('mrlDlgChainMode').value,
+    limit_order: $('mrlDlgOrder').value,
+    account_overrides: $('mrlDlgAccOverrides').value,
     window_sec: $('mrlDlgWindow').value,
     token_quota_per_account: $('mrlDlgTok').value,
+    token_quota_pct: $('mrlDlgTokPct').value,
     credit_quota_per_account: $('mrlDlgCreditAcc').value,
     credit_quota_per_pool: $('mrlDlgCreditPool').value,
     note: $('mrlDlgNote').value,
@@ -7165,18 +7642,65 @@ async function deleteMrlLimit() {
 
 function renderMrlPreview(p) {
   const pv = p || {};
+  const lim = pv.limit || {};
   const q = pv.quota || {};
   const pool = pv.pool || {};
-  const reasons = (pv.rationale || []).map(r => '<li>' + esc(String(r)) + '</li>').join('');
+  const globalObserve = !!((mrlView && mrlView.policy && mrlView.policy.only_observe));
+  const observe = globalObserve || lim.source !== 'manual';
+  const routable = Number(pv.routable_accounts || 0);
+  const overCount = Number(pv._overCount != null ? pv._overCount : (lim.account_overrides || []).length);
+  const per = Number(q.token_per_account || 0);
+  const poolQuota = Number(pool.quota_tokens || 0);
+  const used = Number(pool.used_tokens || 0);
+  const pct = Number(pool.pct || 0);
+  const held = lim.on_hit === 'hold';
+  const pass = lim.on_hit === 'passthrough';
+  const chainSteps = !held && Array.isArray(pv.chain) ? pv.chain.filter(Boolean) : [];
+  const orderText = pv.limit_order === 'model_first' ? '先换模型（保持账号）' : '先换号（保持模型）';
+  let whenFull;
+  if (lim.on_hit === 'hold') whenFull = '直接返回 429';
+  else if (lim.on_hit === 'passthrough') whenFull = '放行，不处理';
+  else whenFull = chainSteps.length ? '换备用模型' : '没有备用模型，直接返回 429';
+  const winSec = Number(q.window_sec || lim.window_sec || 0);
+  const period = winSec === 86400 ? '24 小时' : mrlWindowLabel(winSec);
+  const quotaPct = Math.round(Number(q.token_quota_pct || 0));
+  const perText = '<b>' + esc(formatTokenCount(per)) + '</b> token' +
+    (q.inferred
+      ? (quotaPct > 0 ? '（上游 ' + String(quotaPct) + '%）' : '（按上游推算）')
+      : (quotaPct > 0 ? '（×' + String(quotaPct) + '%）' : ''));
+  const quotaLine = overCount
+    ? '单号按各自配额合计，本模型号池 <b>' + esc(formatTokenCount(poolQuota)) + '</b>；' +
+      String(routable) + ' 个可用号；本周期已用 <b>' + esc(formatTokenCount(used)) + '</b>（' + pct.toFixed(1) + '%）。'
+    : '单号 <b>' + perText + '</b> × <b>' + String(routable) + '</b> 个可用号 = 本模型号池 <b>' +
+      esc(formatTokenCount(poolQuota)) + '</b>；本周期已用 <b>' + esc(formatTokenCount(used)) + '</b>（' + pct.toFixed(1) + '%）。';
+  const localLine = observe
+    ? '只统计，不跳过账号，也不触发本地 429。'
+    : pass
+      ? '放行，不跳过账号，也不触发本地 429；请求按原选号逻辑继续，由上游自行判断。'
+      : '单号用到 <b>' + perText + '</b> 后自动跳过；全部 <b>' + String(routable) +
+        '</b> 个号都不可用时，<b>' + esc(whenFull) + '</b>。';
+  const chainLine = held
+    ? '<span class="tag mute">不使用（429 不使用备用模型）</span>'
+    : chainSteps.length
+      ? chainHtml(chainSteps, pv.chain_source)
+      : '<span class="tag mute">无（直接 429）</span>';
+  const chainModeLabel = held ? '不使用（429）' : mrlChainModeLabel(lim.chain_mode || 'fallback');
+  const sixLine = esc(orderText) + '；备用来源：' + esc(chainModeLabel) + '；备用链：' + chainLine +
+    (!held && pv.limit_order === 'model_first' && chainSteps.length ? '；链走完回原模型换下一个号' : '');
   $('mrlPreview').innerHTML =
-    '<div class="ml-pv-hd">预览 ' + mrlStateTag(pv.limit_state) +
+    '<div class="ml-pv-hd">保存后会怎样 ' + mrlAvailabilityTag(pv, observe) +
       (pv.degrading ? ' <span class="tag mute">会降级</span>' : '') + '</div>' +
-    '<div class="ml-pv-kv">单账号 ' + esc(formatTokenCount(q.token_per_account)) + (q.inferred ? '（沿用推算）' : '') +
-      ' · 池级 ' + esc(formatTokenCount(pool.quota_tokens)) +
-      ' · 已用 ' + esc(formatTokenCount(pool.used_tokens)) +
-      ' · 可路由账号 ' + String(Number(pv.routable_accounts || 0)) + '</div>' +
-    chainHtml(pv.chain, pv.chain_source) +
-    (reasons ? '<ul>' + reasons + '</ul>' : '<div class="hint">后端没有给出推算依据</div>');
+    '<div class="ml-pv-box">' +
+      '<div class="ml-pv-line"><b>额度核算：</b>' + quotaLine + '</div>' +
+      '<div class="ml-pv-line"><b>限流模式：</b>' + localLine + '</div>' +
+      '<div class="ml-pv-line"><b>切换与兜底：</b>' + sixLine + '</div></div>' +
+    '<ul class="ml-pv-list">' +
+      '<li><b>适用：</b>' + esc(String(pv.realm || '') + (pv.model ? ' · ' + pv.model : ' · 全部模型')) + '</li>' +
+      '<li><b>单号独立配额：</b>' + (overCount ? String(overCount) + ' 个号有单独上限' : '未填') + '</li>' +
+      '<li><b>统计周期：</b>' + esc(period) + '</li>' +
+      (held ? '<li><b>429 行为：</b>不调用上游，直接返回限流错误，并带预计恢复时间。</li>' : '') +
+      '<li><b>上游模型限流时：</b>' + esc(orderText) + '</li>' +
+    '</ul>';
 }
 
 async function previewMrlLimit() {
@@ -7243,6 +7767,68 @@ $('btnMrlSave').addEventListener('click', saveMrlLimit);
 $('btnMrlDelete').addEventListener('click', deleteMrlLimit);
 $('btnMrlPreview').addEventListener('click', previewMrlLimit);
 
+$('mrlMode').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-mode]');
+  if (!btn) return;
+  const observe = btn.dataset.mode === 'observe';
+  let d;
+  try {
+    d = await api('model_limits/policy', { method: 'POST', body: JSON.stringify({ op: 'mode', observe: observe }) });
+  } catch (err) {
+    toast('切换全局模式失败：' + err.message, 'err');
+    return;
+  }
+  toast(observe ? '已切到「仅观察」：本地不拦、不改道' : '已切到「生效」：手动限流开始工作', 'ok');
+  if (d && d.view) applyMrlView(d.view); else loadModelLimits(true);
+});
+
+/* 填成固定值：把当前比例算成一个 token 数；之后不再跟随上游变化。 */
+$('mrlDlgTok90').addEventListener('click', () => {
+  const realm = $('mrlDlgRealm').value;
+  const model = $('mrlDlgModel').value;
+  const row = mrlRowOf(realm, model);
+  let base = realm === 'global' ? 100000000 : 200000000;
+  let savedPct = 0;
+  if (row && row.quota && row.quota.inferred && Number(row.quota.token_per_account) > 0) {
+    base = Number(row.quota.token_per_account);
+    savedPct = Number(row.quota.token_quota_pct || 0);
+    if (savedPct > 0) base = Math.round(base * 100 / savedPct);
+  }
+  const typed = Math.max(0, Math.round(Number($('mrlDlgTok').value || 0)));
+  if (typed > 0) base = typed;
+  const pct = Math.round(Number($('mrlDlgTokPct').value || 0));
+  if (pct <= 0 || pct > 100) {
+    toast('先在右侧填 1-100 的比例', 'err');
+    return;
+  }
+  $('mrlDlgTok').value = String(Math.round(base * pct / 100));
+  $('mrlDlgTokPct').value = '0';
+  renderMrlDraftPreview();
+});
+
+['mrlDlgOnHit', 'mrlDlgChainMode', 'mrlDlgSource'].forEach(id => {
+  const el = $(id);
+  if (!el) return;
+  const refresh = () => {
+    syncMrlDlgLinked();
+    renderMrlDraftPreview();
+  };
+  el.addEventListener('change', refresh);
+  el.addEventListener('input', refresh);
+});
+['mrlDlgRealm', 'mrlDlgModel', 'mrlDlgOrder', 'mrlDlgWindow',
+  'mrlDlgTok', 'mrlDlgTokPct', 'mrlDlgCreditAcc', 'mrlDlgCreditPool', 'mrlDlgNote',
+  'mrlDlgChain', 'mrlDlgAccOverrides'].forEach(id => {
+  const el = $(id);
+  if (el) {
+    el.addEventListener('input', () => {
+      if (id === 'mrlDlgChain') syncMrlChainHint();
+      renderMrlDraftPreview();
+    });
+    el.addEventListener('change', renderMrlDraftPreview);
+  }
+});
+
 $('mrlPreset').addEventListener('change', async e => {
   const id = String(e.target.value || '');
   if (!id) return;
@@ -7256,6 +7842,19 @@ $('mrlPreset').addEventListener('change', async e => {
     return;
   }
   toast('已切到预设「' + label + '」', 'ok');
+  if (d && d.view) applyMrlView(d.view); else loadModelLimits(true);
+});
+
+$('mrlOrder').addEventListener('change', async e => {
+  const order = String(e.target.value || 'account_first');
+  let d;
+  try {
+    d = await api('model_limits/policy', { method: 'POST', body: JSON.stringify({ op: 'order', realm: '', model: '', limit_order: order }) });
+  } catch (err) {
+    toast('切换模型限流后的顺序失败：' + err.message, 'err');
+    return;
+  }
+  toast(order === 'model_first' ? '默认已改为先换模型' : '默认已改为先换号', 'ok');
   if (d && d.view) applyMrlView(d.view); else loadModelLimits(true);
 });
 
@@ -7307,3 +7906,110 @@ $('mrlBody').addEventListener('click', e => {
   renderMrlRows();
 });
 // <<< modellimits-app
+
+/* ── 主动额度扫描 ─────────────────────────────────────────────────── */
+// 视图只读快照 + 一个手动触发按钮。扫描本身在后台跑，前端轮询即可看进度：
+// 手动触发回 202 后立刻返回，running=true 期间每 3 秒刷一次，结束就停。
+let qsTimer = null;
+let qsRows = [];
+
+// 状态取自后端 last_kind（Result* 常量），不是前端猜的：
+//   ok=可用 / quota=额度满 / busy=上游繁忙(不算满) / transient=网络抖动 / denied=凭据失效
+const QS_KINDS = {
+  ok: ['<span class="tag ok">可用</span>', ''],
+  quota: ['<span class="tag bad">额度满</span>', '等重置窗口'],
+  busy: ['<span class="tag">上游繁忙</span>', '不算额度满'],
+  transient: ['<span class="tag">抖动</span>', '下次重试'],
+  denied: ['<span class="tag bad">凭据失效</span>', '该号需重新登录'],
+};
+
+function qsState(row) {
+  if (!row.last_try) return ['<span class="tag">未扫过</span>', ''];
+  return QS_KINDS[row.last_kind] || ['<span class="tag">未知</span>', ''];
+}
+
+function renderQuotaScan(d) {
+  qsRows = d.rows || [];
+  const en = !!d.enabled;
+  const note = $('qsNote');
+  if (note) {
+    if (!en) note.textContent = '未启用（配置 pool.quota_scan_enabled）';
+    else if (d.running) note.textContent = '扫描中…';
+    else if (d.last_run) note.textContent = '上次手动扫描：' + ago(d.last_run) + '，发出 ' + (d.last_sent || 0) + ' 条';
+    else note.textContent = '周期 ' + (d.interval || 0) + ' 分钟 / 每轮 ' + (d.batch || 0) + ' 条';
+  }
+  const btn = $('btnQuotaScan');
+  if (btn) {
+    btn.disabled = !en || !!d.running;
+    btn.textContent = d.running ? '扫描中…' : '立即扫描一次';
+  }
+  const st = $('qsStats');
+  if (st) {
+    const total = qsRows.length;
+    const ok = qsRows.filter(r => r.last_kind === 'ok').length;
+    const blocked = qsRows.filter(r => r.last_kind === 'quota').length;
+    st.innerHTML =
+      '<div class="st"><span class="k">配额线</span><b>' + total + '</b></div>' +
+      '<div class="st"><span class="k">可用</span><b>' + ok + '</b></div>' +
+      '<div class="st"><span class="k">已满</span><b>' + blocked + '</b></div>';
+  }
+  const q = (($('qsQ') || {}).value || '').trim().toLowerCase();
+  const rows = !q ? qsRows : qsRows.filter(r =>
+    String(r.uid || '').toLowerCase().includes(q) || String(r.model || '').toLowerCase().includes(q));
+  const tb = $('qsBody');
+  if (!tb) return;
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="9" class="hint">' +
+      (en ? '还没有扫描记录——点右上角「立即扫描一次」，或等下一个周期。' : '功能未启用。') + '</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map(r => {
+    const [tag, why] = qsState(r);
+    return '<tr>' +
+      '<td><code>' + esc(String(r.uid || '').slice(0, 12)) + '</code></td>' +
+      '<td>' + esc(r.model || '') + '</td>' +
+      '<td>' + esc(r.realm || '—') + '</td>' +
+      '<td>' + tag + '</td>' +
+      '<td>' + ago(r.last_try) + '</td>' +
+      '<td>' + ago(r.last_ok) + '</td>' +
+      '<td>' + (r.next_due ? ago(r.next_due).replace('前', '后') : '—') + '</td>' +
+      '<td>' + (r.fails || 0) + '</td>' +
+      '<td class="hint">' + esc(why || r.last_result || '') + '</td>' +
+    '</tr>';
+  }).join('');
+}
+
+async function loadQuotaScan() {
+  try {
+    const d = await api('quotascan');
+    renderQuotaScan(d);
+    // 只在扫描中才继续轮询：扫描一次要几十秒，无限轮询只是白耗请求。
+    if (d.running) {
+      clearTimeout(qsTimer);
+      qsTimer = setTimeout(loadQuotaScan, 3000);
+    }
+  } catch (e) {
+    const note = $('qsNote');
+    if (note) note.textContent = '读取失败：' + (e.message || e);
+  }
+}
+
+async function runQuotaScan() {
+  const btn = $('btnQuotaScan');
+  if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
+  try {
+    await api('quotascan/run', { method: 'POST' });
+    await loadQuotaScan();
+  } catch (e) {
+    // 409 = 已在跑（多标签/双击），刷新一次让按钮回到正确状态即可，不当错误报。
+    if (e.status === 409) { await loadQuotaScan(); return; }
+    const note = $('qsNote');
+    if (note) note.textContent = '触发失败：' + (e.message || e);
+    if (btn) { btn.disabled = false; btn.textContent = '立即扫描一次'; }
+  }
+}
+
+/* 事件绑定放在本块末尾：前端测试会按函数边界切片跑 node 校验，
+   绑定写在别人切片里会引用到尚未定义的函数（实测 packages 用例 ReferenceError）。 */
+if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
+if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });

@@ -51,6 +51,10 @@ type Snapshot struct {
 	AllowlistEnabled bool
 	ModelAliases     map[string]string   // 客户端名 → 真实模型名（首候选；键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
 	ModelAliasChains map[string][]string // 客户端名 → 真实模型候选链（按序尝试，失败/冷却后换下一个）；nil = 不映射。值可带 realm 前缀跨域指向。
+	// BareRealm 裸名域偏好（config models.bare_realm，issue #320）："" / "cn" =
+	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
+	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。
+	BareRealm string
 	// ModelFallback 模型降级路由表（pool.model_fallback）：6004 模型级限流时改用
 	// 的等价模型（裸名 → 裸名）。nil = 不降级。与 aliases 的区别：aliases 是
 	// 「客户端名→真实名」的静态映射，本表是「限流时的临时改道」，且不写持久状态。
