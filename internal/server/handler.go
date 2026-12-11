@@ -483,11 +483,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && isChatEntry(r.URL.Path) {
 		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
-		if h.loadLive().RecordClientInfo {
+		live := h.loadLive()
+		if live.RecordClientInfo {
 			trace.captureClientInfo(r)
 		}
 		r = r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, trace))
 		obs := &responseObserver{ResponseWriter: w}
+		// 响应回包与请求上下文同一个开关（都是用户数据，默认不落盘）。
+		// 上限与上下文预算同源，超限截断并在事件里标记。
+		if live.RecordContext {
+			trace.resp = newRespCapture(archiveContextLimit(live.RecordContextMaxKB))
+			obs.capture = trace.resp.capture
+		}
 		w.Header().Set("X-Request-Id", trace.id)
 		h.cfg.RequestLog.Begin()
 		defer func() {

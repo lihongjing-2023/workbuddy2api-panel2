@@ -302,6 +302,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/error_summary", p.errorSummary)
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.requestMetrics)
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.requestLogs)
+	// 单条请求的完整事件（含请求上下文与响应回包）：列表刻意不带回包正文，
+	// 点行时才按 RequestID 取这一条。
+	p.mux.HandleFunc("GET /panel/api/request_detail", p.requestDetail)
 	// 粘性会话索引（聚合）与单会话时间线（正序，看消息变化）。
 	p.mux.HandleFunc("GET /panel/api/sticky_sessions", p.stickySessions)
 	p.mux.HandleFunc("GET /panel/api/sticky_timeline", p.stickyTimeline)
@@ -651,7 +654,22 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("recent"); v == "0" || strings.EqualFold(v, "false") {
 		snap.Recent = nil
 	}
+	// 聚合接口只用来算成功率/可用性，不展示回包正文；带上就是每 5 秒几十 MB 的传输。
+	stripResponseBodies(snap.Recent)
 	writeJSON(w, http.StatusOK, snap)
+}
+
+// stripResponseBodies 去掉列表/聚合接口副本里的回包正文，只留 has_response 标记。
+// 单条回包最大几百 KB，列表（1000 条）/聚合（100 条）带上它会让一次轮询变成几十 MB；
+// 要正文的只有面板点行时的 request_detail（按 RequestID 取单条）。
+// 入参是 ReadArchive / Snapshot 返回的副本，原地改不会影响归档与内存环。
+func stripResponseBodies(rows []reqlog.Event) {
+	for i := range rows {
+		if rows[i].Response != "" {
+			rows[i].HasResponse = true
+			rows[i].Response = ""
+		}
+	}
 }
 
 // requestLogs 从 JSONL 归档读取最近请求；limit 默认 200、最大 1000。
@@ -692,7 +710,43 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []reqlog.Event{}
 	}
+	// 列表不带回包正文：单条最大几百 KB，1000 条就是几百 MB 的 JSON（面板每开一次
+	// 日志都要传一遍）。只留 has_response 标记，点行时用 request_detail 取当期这一条。
+	stripResponseBodies(rows)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "limit": limit})
+}
+
+// requestDetail 返回单条请求的完整事件（含 Context / Response）。
+//
+// 列表接口刻意不带响应回包（见 requestLogs），面板点开一行时才来这里取。
+// id 必填；t（事件时间，unix 秒/毫秒或 RFC3339）可选，用来把归档扫描收窄到
+// 事件前后的两个按天分片文件——不给就从内存环 + 全部归档里找。
+func (p *Panel) requestDetail(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "id is required")
+		return
+	}
+	var from, to time.Time
+	if t := parseTimeParam(r.URL.Query().Get("t")); !t.IsZero() {
+		from, to = t.Add(-time.Hour), t.Add(time.Hour)
+	}
+	e, ok, err := p.cfg.RequestLog.Find(id, from, to)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
+		// 归档按天轮转 / 被「清空归档」删掉后，列表里还能看到（内存环）或已经看不到
+		// 的事件都可能查不到正文；如实 404，前端据此说「详情已不可用」，不编内容。
+		writeErr(w, http.StatusNotFound, "request event not found（日志可能已轮转或清空）")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entry": e})
 }
 
 // stickySessions 粘性会话索引：按会话键聚合最近请求（面板「运行日志 → 粘性会话」）。
@@ -760,6 +814,9 @@ func (p *Panel) stickyTimeline(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []reqlog.Event{}
 	}
+	// 时间线只展开请求上下文（见 renderStickyTimeline），不展示回包正文；正文
+	// 仍可通过事件日志点行取详情，这里不必为 1000 条各传一份。
+	stripResponseBodies(rows)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "key": key, "limit": limit})
 }
 

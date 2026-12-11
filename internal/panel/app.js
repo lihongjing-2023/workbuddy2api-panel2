@@ -6118,7 +6118,7 @@ function renderEventTable() {
     const ip = e.client_ip || '-';
     const ua = e.user_agent || '-';
 
-    return '<tr data-ev="' + i + '"' + (e.context ? ' title="点击查看请求上下文"' : '') + '>' +
+    return '<tr data-ev="' + i + '" title="点击查看请求详情（请求上下文 / 响应内容）">' +
       '<td class="time-cell"><div class="t-time">' + esc(tStr) + '</div><div class="t-date">' + esc(dStr) + '</div></td>' +
       '<td><div class="acct-cell"><span class="acct-icon"></span><span title="' + esc(acctRaw) + '">' + esc(acctClean) + '</span></div></td>' +
       '<td class="model-cell"><div class="m-name">' + esc(mName) + realmTag + '</div></td>' +
@@ -6196,18 +6196,23 @@ function renderEventContext(ctx) {
   return '<div class="ev-ctx">' + parts.join('') + '</div>';
 }
 
-// 事件行点击打开上下文弹窗。挂 tbody 一次，重渲染后照样有效。
+// 事件行点击打开「请求详情」：两个页签——请求上下文（发出去的）、响应内容（收回来的）。
+// 挂 tbody 一次，重渲染后照样有效。
+// 列表刻意不带响应正文（一条最大几百 KB），所以点行时按 request_id 单独取一次详情；
+// 上下文列表里本来就有，先渲染出来，「响应内容」页签在详情回来前显示读取中。
 if ($('eventTableBody')) $('eventTableBody').onclick = ev => {
   const tr = ev.target.closest('tr[data-ev]');
   if (!tr) return;
-  // 点的是粘性列里的会话键：想看的是「这个会话」而不是「这条请求的上下文」，
-  // 交给文件末尾的粘性时间线监听处理，这里不弹上下文。
+  // 点的是粘性列里的会话键：想看的是「这个会话」而不是「这条请求的详情」，
+  // 交给文件末尾的粘性时间线监听处理，这里不弹详情。
   if (ev.target.closest('[data-sticky-jump]')) return;
-  const e = eventRows[Number(tr.dataset.ev)] || {};
-  // 标题带上请求身份：弹窗遮住表格后，否则看不出打开的是哪一条。
-  $('evCtxHint').textContent = [e.time ? fmtLocalDateTime(e.time) : '', e.path, e.model].filter(Boolean).join(' · ');
-  setHTML($('evCtxBody'), renderEventContext(e.context));
-  $('evCtxVeil').classList.add('on');
+  evOpenDetail(eventRows[Number(tr.dataset.ev)] || {});
+};
+if ($('evCtxTabs')) $('evCtxTabs').onclick = ev => {
+  const b = ev.target.closest('[data-evtab]');
+  if (!b) return;
+  evDetailTab = b.dataset.evtab;
+  evRenderDetail();
 };
 if ($('btnEvCtxClose')) $('btnEvCtxClose').onclick = () => $('evCtxVeil').classList.remove('on');
 // 点遮罩关闭（与其它弹窗一致：只在点在 veil 自身时关，点内容不关）。
@@ -6230,6 +6235,365 @@ function deriveEventExecutor(ua) {
   if (l.includes('continue')) return 'ContinueExecutor';
   if (l.includes('openai') || l.includes('python')) return 'OpenAIClient';
   return 'WorkBuddyExecutor';
+}
+
+/* ── 请求详情（上下文 / 响应双页签）──────────────────────────────────
+ * 归档事件里记的是**客户端实际收到的那段回包原文**：非流式 = 响应 JSON，
+ * 流式 = SSE 帧原文（event:/data: 行都在）。所以这里不按某一种协议写死：
+ *   - 流式：逐帧解析，汇总出 思考 / 回复 / 工具调用 / usage，再给「逐帧时间线」；
+ *   - 非流式：直接按结构读（chat completions / responses / messages / 出图）；
+ *   - 认不出的结构：原文兜底，绝不因为解析失败就把内容藏起来。
+ * 列表不带回包正文（一条最大几百 KB），点行时按 request_id 取详情接口。
+ */
+let evDetailRow = null;      // 列表里那条精简事件
+let evDetailFull = null;     // request_detail 返回的完整事件（含 context / response）
+let evDetailErr = '';
+let evDetailLoading = false;
+let evDetailTab = 'req';
+let evDetailSeq = 0;         // 连续点行时丢弃过期请求的回包
+
+function evOpenDetail(row) {
+  evDetailRow = row || {};
+  evDetailFull = null;
+  evDetailErr = '';
+  evDetailTab = 'req';
+  evDetailLoading = false;
+  const r = evDetailRow;
+  const ms = r.time ? Date.parse(r.time) : 0;
+  // 标题带上请求身份：弹窗遮住表格后，否则看不出打开的是哪一条。
+  $('evCtxHint').textContent = [ms ? fmtLocalDateTime(ms) : '', r.path, r.model].filter(Boolean).join(' · ');
+  $('evCtxVeil').classList.add('on');
+  const id = r.request_id || '';
+  if (id) {
+    evDetailLoading = true;
+    const seq = ++evDetailSeq;
+    // t 用来把归档扫描收窄到事件附近的按天分片文件；没有时间就交给后端全量找。
+    const q = 'id=' + encodeURIComponent(id) + (ms ? '&t=' + Math.floor(ms / 1000) : '');
+    api('request_detail?' + q).then(res => {
+      if (seq !== evDetailSeq) return;
+      evDetailLoading = false;
+      evDetailFull = (res && res.entry) || null;
+      evRenderDetail();
+    }).catch(err => {
+      if (seq !== evDetailSeq) return;
+      evDetailLoading = false;
+      evDetailErr = (err && err.message) || String(err);
+      evRenderDetail();
+    });
+  }
+  evRenderDetail();
+}
+
+function evRenderDetail() {
+  const tabs = $('evCtxTabs');
+  if (tabs) {
+    const bs = tabs.querySelectorAll('[data-evtab]');
+    for (let i = 0; i < bs.length; i++) bs[i].classList.toggle('on', bs[i].dataset.evtab === evDetailTab);
+  }
+  const full = evDetailFull || {};
+  const row = evDetailRow || {};
+  let html;
+  if (evDetailTab === 'resp') {
+    if (evDetailLoading) {
+      html = '<div class="ev-ctx-empty">正在读取响应…</div>';
+    } else if (evDetailErr) {
+      html = '<div class="ev-ctx-empty ev-ctx-warn">读取响应失败：' + esc(evDetailErr) +
+        '（列表不带回包正文，这条可能已随日志轮转/清空）</div>';
+    } else {
+      html = evRenderResponse(full);
+    }
+  } else {
+    html = renderEventContext(full.context || row.context);
+  }
+  setHTML($('evCtxBody'), html);
+}
+
+// evRenderResponse 把一整段回包原文渲染成「指标 → 用量 → 思考 → 回复 → 工具 → 原始」。
+function evRenderResponse(e) {
+  e = e || {};
+  const raw = typeof e.response === 'string' ? e.response : '';
+  if (!raw) {
+    return '<div class="ev-ctx-empty">这条请求没有记录响应内容' +
+      (e.has_response ? '' : '（需要在「配置 → 日志」打开「记录请求上下文与响应内容」后新产生的请求才有；' +
+        '语音/图片等二进制回包不记录）') + '</div>';
+  }
+  const d = evDigestResponse(raw, e.response_mode || '');
+  const chips = [];
+  chips.push('<span class="ev-resp-chip">' + (d.mode === 'stream' ? '流式 SSE · ' + d.frames.length + ' 帧' : d.mode === 'json' ? '非流式' : '原文（解析失败）') + '</span>');
+  if (d.finish) chips.push('<span class="ev-resp-chip">结束原因 ' + esc(d.finish) + '</span>');
+  if (e.response_bytes) chips.push('<span class="ev-resp-chip">' + esc(evBytes(e.response_bytes)) + '</span>');
+  if (e.response_truncated) chips.push('<span class="ev-resp-chip warn">已截断，只留前 ' + esc(evBytes(raw.length)) + '</span>');
+  if (d.errors.length) chips.push('<span class="ev-resp-chip bad">错误 ' + d.errors.length + ' 条</span>');
+  d.notes.forEach(n => chips.push('<span class="ev-resp-chip">' + esc(n) + '</span>'));
+
+  const parts = ['<div class="ev-resp-meta">' + chips.join('') + '</div>'];
+  if (d.errors.length) {
+    parts.push(evSection('错误', '<pre>' + esc(d.errors.join('\n')) + '</pre>'));
+  }
+  if (d.usage) parts.push(evUsageBlock(d.usage));
+  if (d.thinking) parts.push(evSection('思考过程', '<pre>' + esc(d.thinking) + '</pre>', 'ev-resp-think'));
+  if (d.text) parts.push(evSection('回复内容', '<pre>' + esc(d.text) + '</pre>'));
+  const tools = d.tools.filter(Boolean);
+  if (tools.length) parts.push(evSection('工具调用（' + tools.length + '）', tools.map(evToolBlock).join('')));
+  if (d.mode === 'stream' && d.frames.length) parts.push(evFramesBlock(d.frames));
+  parts.push(evRawBlock(raw, d.mode === 'stream' ? 'SSE 原文' : 'JSON 原文'));
+  return '<div class="ev-resp">' + parts.join('') + '</div>';
+}
+
+function evBytes(n) {
+  n = Number(n) || 0;
+  if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+function evSection(title, inner, cls) {
+  return '<div class="ev-resp-sec' + (cls ? ' ' + cls : '') + '">' +
+    '<div class="ev-resp-title">' + esc(title) + '</div>' + inner + '</div>';
+}
+
+function evRawBlock(raw, label) {
+  let text = raw;
+  // 非流式能做无损缩进就缩进，读结构比读一行紧凑 JSON 直观；解析失败（截断）保持原文。
+  if (label.indexOf('JSON') >= 0) {
+    try { text = JSON.stringify(JSON.parse(raw), null, 2); } catch (_) { /* 原文兜底 */ }
+  }
+  return '<details class="ev-resp-raw"><summary>原始回包（' + esc(label) + '，' + esc(evBytes(raw.length)) +
+    '）</summary><pre>' + esc(text) + '</pre></details>';
+}
+
+// evFramesBlock 逐帧时间线。帧数上限 3000：一整段长回复按 token 分帧能到几千，
+// 再多就只剩 DOM 开销了——原始回包里始终是全文，这里只把「上限之外」说出来。
+function evFramesBlock(frames) {
+  const shown = frames.slice(0, 3000);
+  const rows = shown.map((f, i) => {
+    const kind = f.event || (f.done ? '[DONE]' : (f.json && f.json.type) || 'data');
+    const body = f.json ? JSON.stringify(f.json, null, 2) : f.data;
+    return '<div class="ev-resp-frame"><div class="hd">#' + (i + 1) + ' <b>' + esc(kind) + '</b></div>' +
+      '<pre>' + esc(body || '') + '</pre></div>';
+  }).join('');
+  const rest = frames.length > shown.length
+    ? '<div class="ev-resp-frame"><div class="hd">其余 ' + (frames.length - shown.length) + ' 帧见「原始回包」</div></div>'
+    : '';
+  return '<details class="ev-resp-frames"><summary>逐帧时间线（' + frames.length + ' 帧，点开看每一帧原文）</summary>' +
+    rows + rest + '</details>';
+}
+
+function evUsageBlock(u) {
+  const labels = {
+    prompt_tokens: '输入 token', completion_tokens: '输出 token', total_tokens: '合计 token',
+    input_tokens: '输入 token', output_tokens: '输出 token', reasoning_tokens: '思考 token',
+    cache_hit_tokens: '缓存命中', cache_miss_tokens: '缓存未命中',
+    cache_creation_input_tokens: '缓存写入', cache_read_input_tokens: '缓存命中',
+    cached_tokens: '缓存命中', accepted_prediction_tokens: '采纳预测 token',
+    rejected_prediction_tokens: '拒绝预测 token', audio_tokens: '语音 token',
+    cost: '成本', credits: '积分',
+  };
+  const items = [];
+  Object.keys(u || {}).forEach(k => {
+    const v = u[k];
+    if (v == null) return;
+    if (typeof v === 'object' && !Array.isArray(v)) {
+      Object.keys(v).forEach(k2 => {
+        const v2 = v[k2];
+        if (v2 == null) return;
+        items.push([labels[k2] || (k + ' · ' + k2).replace(/_/g, ' '), v2]);
+      });
+      return;
+    }
+    items.push([labels[k] || String(k).replace(/_/g, ' '), v]);
+  });
+  if (!items.length) return '';
+  const cells = items.map(it => '<div><div class="k">' + esc(String(it[0])) + '</div>' +
+    '<div class="v">' + esc(typeof it[1] === 'number' ? formatEventNum(it[1]) : String(it[1])) + '</div></div>').join('');
+  return evSection('用量 usage', '<div class="ev-resp-usage">' + cells + '</div>');
+}
+
+function evToolBlock(t) {
+  if (!t) return '';
+  let args = t.arguments || '';
+  if (typeof args === 'object') { try { args = JSON.stringify(args, null, 2); } catch (_) { args = String(args); } }
+  if (typeof args === 'string' && args) {
+    try { args = JSON.stringify(JSON.parse(args), null, 2); } catch (_) { /* 半截 JSON（流式未收完）原样展示 */ }
+  }
+  return '<div class="ev-resp-tool"><span class="nm">' + esc(t.name || '(未命名工具)') + '</span>' +
+    (t.id ? '<span class="id">' + esc(t.id) + '</span>' : '') +
+    (args ? '<pre style="margin:6px 0 0">' + esc(args) + '</pre>' : '') + '</div>';
+}
+
+// evDigestResponse 把回包原文拆成结构化摘要。mode 由后端记录（stream/json），
+// 老归档没有该字段时按内容嗅探；解析失败一律回落原文（mode='raw'）。
+function evDigestResponse(raw, mode) {
+  const out = { mode: 'json', thinking: '', text: '', tools: [], usage: null, errors: [], notes: [], finish: '', frames: [], blockTools: {} };
+  if (!raw) return out;
+  const looksStream = /^\s*(event:|data:|:)/.test(raw);
+  if (mode === 'stream' || (mode !== 'json' && looksStream)) {
+    out.mode = 'stream';
+    out.frames = evParseStream(raw);
+    out.frames.forEach(f => evDigestJSON(f.json, out));
+    return out;
+  }
+  let obj = null;
+  try { obj = JSON.parse(raw); } catch (_) { /* 截断/非 JSON */ }
+  if (!obj || typeof obj !== 'object') { out.mode = 'raw'; return out; }
+  evDigestJSON(obj, out);
+  return out;
+}
+
+// evParseStream 按空行切 SSE 帧。data: 多行按 SSE 规范用 \n 拼接；[DONE] 单独标记；
+// 心跳注释（": ping"）与空 chunk 丢掉——它们不带内容，只会把时间线撑长。
+function evParseStream(raw) {
+  const frames = [];
+  String(raw).split(/\r?\n\r?\n/).forEach(chunk => {
+    const lines = chunk.split(/\r?\n/);
+    let event = '';
+    const data = [];
+    lines.forEach(l => {
+      if (!l) return;
+      if (l.charAt(0) === ':') return;
+      if (l.indexOf('event:') === 0) { event = l.slice(6).trim(); return; }
+      if (l.indexOf('data:') === 0) { data.push(l.slice(5).replace(/^\s/, '')); return; }
+      data.push(l);
+    });
+    const payload = data.join('\n');
+    if (!payload && !event) return;
+    if (payload.trim() === '[DONE]') { frames.push({ event: event, data: payload, json: null, done: true }); return; }
+    let json = null;
+    if (payload) { try { json = JSON.parse(payload); } catch (_) { /* 粘连帧/半截帧 */ } }
+    frames.push({ event: event, data: payload, json: json, done: false });
+  });
+  return frames;
+}
+
+// evDigestJSON 认三种协议 + 出图回包；每种都只认字段，不假设顺序。
+// 认不出的对象不会丢失——原始回包页签里始终是全文。
+function evDigestJSON(j, out) {
+  if (!j || typeof j !== 'object') return;
+  if (j.error) out.errors.push(typeof j.error === 'string' ? j.error : JSON.stringify(j.error));
+  if (j.usage && typeof j.usage === 'object') out.usage = Object.assign({}, out.usage || {}, j.usage);
+
+  // OpenAI chat（流式 delta / 非流式 message）
+  const ch = Array.isArray(j.choices) ? j.choices[0] : null;
+  if (ch && typeof ch === 'object') {
+    const part = ch.delta || ch.message || {};
+    if (typeof part.content === 'string' && part.content) out.text += part.content;
+    else if (Array.isArray(part.content)) evAddContentBlocks(part.content, out);
+    const think = part.reasoning_content || part.reasoning;
+    if (typeof think === 'string' && think) out.thinking += think;
+    if (Array.isArray(part.tool_calls)) part.tool_calls.forEach(tc => evAddOpenAITool(out, tc));
+    if (ch.finish_reason) out.finish = String(ch.finish_reason);
+  }
+
+  // Anthropic /v1/messages
+  if (j.type === 'content_block_start' && j.content_block) {
+    const b = j.content_block;
+    if (b.type === 'tool_use') {
+      const t = { name: b.name || '', id: b.id || '', arguments: typeof b.input === 'object' ? JSON.stringify(b.input) : String(b.input || '') };
+      out.tools.push(t);
+      if (typeof j.index === 'number') out.blockTools[j.index] = t;
+    } else if (b.type === 'text' && typeof b.text === 'string') {
+      out.text += b.text;
+    } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
+      out.thinking += b.thinking;
+    }
+  }
+  if (j.type === 'content_block_delta' && j.delta) {
+    const d = j.delta;
+    if (d.type === 'text_delta' && typeof d.text === 'string') out.text += d.text;
+    else if (d.type === 'thinking_delta' && typeof d.thinking === 'string') out.thinking += d.thinking;
+    else if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') {
+      const t = (typeof j.index === 'number' && out.blockTools[j.index]) || out.tools[out.tools.length - 1];
+      if (t) t.arguments += d.partial_json;
+    }
+  }
+  if (j.type === 'message_start' && j.message) {
+    if (Array.isArray(j.message.content)) evAddContentBlocks(j.message.content, out);
+    if (j.message.usage) out.usage = Object.assign({}, out.usage || {}, j.message.usage);
+  }
+  if (j.type === 'message_delta' && j.delta) {
+    if (j.delta.stop_reason) out.finish = String(j.delta.stop_reason);
+    if (j.usage) out.usage = Object.assign({}, out.usage || {}, j.usage);
+  }
+  // Anthropic 非流式：{type:"message", content:[...], stop_reason, usage}
+  if (Array.isArray(j.content)) evAddContentBlocks(j.content, out);
+  if (typeof j.stop_reason === 'string' && !out.finish) out.finish = j.stop_reason;
+
+  // OpenAI /v1/responses 事件流
+  let handledDelta = false;
+  if (typeof j.type === 'string' && j.type.indexOf('response.') === 0) {
+    if (j.type === 'response.output_text.delta' && typeof j.delta === 'string') { out.text += j.delta; handledDelta = true; }
+    else if ((j.type === 'response.reasoning_summary_text.delta' || j.type === 'response.reasoning_text.delta') && typeof j.delta === 'string') { out.thinking += j.delta; handledDelta = true; }
+    else if (j.type === 'response.output_item.added' && j.item && j.item.type === 'function_call') {
+      out.tools.push({ name: j.item.name || '', id: j.item.call_id || j.item.id || '', arguments: '' });
+      if (typeof j.output_index === 'number') out.blockTools[j.output_index] = out.tools[out.tools.length - 1];
+    } else if (j.type === 'response.function_call_arguments.delta' && typeof j.delta === 'string') {
+      const t = (typeof j.output_index === 'number' && out.blockTools[j.output_index]) || out.tools[out.tools.length - 1];
+      if (t) t.arguments += j.delta;
+      handledDelta = true; // 这是工具入参分片，不是正文
+    } else if (j.type === 'response.completed' && j.response) {
+      evDigestJSON(j.response, out);
+    } else if ((j.type === 'response.failed' || j.type === 'response.incomplete') && j.response) {
+      if (j.response.error) out.errors.push(JSON.stringify(j.response.error));
+      if (j.response.status) out.finish = String(j.response.status);
+      if (Array.isArray(j.response.output)) j.response.output.forEach(it => evDigestOutputItem(it, out));
+      if (j.response.usage) out.usage = Object.assign({}, out.usage || {}, j.response.usage);
+    }
+  }
+
+  // /v1/responses 非流式：{object:'response', output:[...], usage:{...}}
+  if (Array.isArray(j.output)) j.output.forEach(it => evDigestOutputItem(it, out));
+  if (j.object === 'response' && j.status) out.finish = String(j.status);
+
+  // 出图 / 文件类：正文是 base64，不该塞进「回复内容」；只报数量，内容看原文。
+  if (Array.isArray(j.data) && j.data.length && j.data[0] && typeof j.data[0] === 'object') {
+    const keys = Object.keys(j.data[0]).join(' / ');
+    out.notes.push('data × ' + j.data.length + '（' + keys + '，见原文）');
+  }
+
+  // 通用兜底：{delta:"..."}（responses 的 message delta）、{completion:"..."}。
+  // 上面已经按类型认过的增量不再走这里，否则同一段文字会被记两遍。
+  if (!handledDelta && typeof j.delta === 'string') out.text += j.delta;
+  if (typeof j.completion === 'string' && !out.text) out.text += j.completion;
+}
+
+function evAddContentBlocks(arr, out) {
+  (arr || []).forEach(c => {
+    if (!c || typeof c !== 'object') return;
+    const t = c.type || '';
+    if (typeof c.text === 'string' && (t === '' || t === 'text' || t === 'output_text')) out.text += c.text;
+    else if (typeof c.thinking === 'string') out.thinking += c.thinking;
+    else if (t === 'tool_use') out.tools.push({ name: c.name || '', id: c.id || '', arguments: typeof c.input === 'object' ? JSON.stringify(c.input) : String(c.input || '') });
+    else if (t === 'tool_result') out.tools.push({ name: 'tool_result', id: c.tool_use_id || '', arguments: typeof c.content === 'string' ? c.content : JSON.stringify(c.content || '') });
+  });
+}
+
+function evDigestOutputItem(it, out) {
+  if (!it || typeof it !== 'object') return;
+  if (it.type === 'message') {
+    if (Array.isArray(it.content)) evAddContentBlocks(it.content, out);
+    else if (typeof it.content === 'string') out.text += it.content;
+  } else if (it.type === 'reasoning') {
+    if (Array.isArray(it.summary)) it.summary.forEach(s => { if (s && typeof s.text === 'string') out.thinking += s.text; });
+    if (Array.isArray(it.content)) evAddContentBlocks(it.content, out);
+  } else if (it.type === 'function_call') {
+    out.tools.push({ name: it.name || '', id: it.call_id || it.id || '', arguments: it.arguments || '' });
+  } else if (it.type === 'function_call_output') {
+    out.tools.push({ name: 'function_call_output', id: it.call_id || '', arguments: typeof it.output === 'string' ? it.output : JSON.stringify(it.output || '') });
+  }
+}
+
+// evAddOpenAITool 累加流式 tool_calls：同一 index 的多帧是「名字先到、参数分片到」，
+// 必须按下标合并，否则每个分片都会变成一个同名空参数的假工具。
+function evAddOpenAITool(out, tc) {
+  if (!tc || typeof tc !== 'object') return;
+  const idx = typeof tc.index === 'number' ? tc.index : out.tools.length;
+  let t = out.tools[idx];
+  if (!t) { t = { name: '', id: '', arguments: '' }; out.tools[idx] = t; }
+  if (tc.id) t.id = tc.id;
+  const fn = tc.function || {};
+  if (fn.name && !t.name) t.name = fn.name;
+  if (typeof fn.arguments === 'string') t.arguments += fn.arguments;
+  if (typeof tc.arguments === 'string') t.arguments += tc.arguments;
 }
 
 // 筛选下拉记住上次选择（issue #160）：日志范围和状态是长期偏好，模型/来源是一次性

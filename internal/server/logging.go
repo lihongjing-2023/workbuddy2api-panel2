@@ -3,6 +3,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
@@ -543,6 +545,9 @@ type requestTrace struct {
 	// context 本轮会话上下文（见 archiveContext），由 logging.request_archive_context
 	// 决定是否填充；关掉时保持 nil，事件里不出现该字段。
 	context json.RawMessage
+	// resp 本轮响应回包的采样缓冲（见 respCapture），与 context 同一个开关；
+	// 关掉时保持 nil，Write 路径零开销。
+	resp *respCapture
 }
 
 // captureClientInfo 采集调用来源（客户端 IP + 截断后的 UA）。开关关闭时保持空串：
@@ -814,6 +819,13 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent
 	e.Context = t.context
+	// 响应回包：只在确实采到字节时填充（二进制/空回包不留空字段）。
+	if t.resp != nil && t.resp.buf.Len() > 0 {
+		e.Response = t.resp.buf.String()
+		e.ResponseMode = t.resp.mode
+		e.ResponseBytes = t.resp.total
+		e.ResponseTruncated = t.resp.truncated
+	}
 	e.ExecutorType = deriveExecutorType(t.userAgent)
 	if e.Outcome == "" {
 		if status >= 200 && status < 300 {
@@ -826,11 +838,81 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	return e
 }
 
+// respCapture 有界响应回包采样：把客户端实际收到的那段回包抄一份进事件，
+// 供面板「响应内容」按原始形态展示（流式按帧、非流式按结构）。
+//
+// 为什么在 Write 层采样而不是在各 handler 里拼：入站有 chat/responses/messages/
+// 出图/视频/检索等十来条路径，各自组装回包的方式不同；而它们最终都必须写 w。
+// 在唯一的出口抄字节，等于「不管哪条路径、不管成功失败」都拿到同一份客户端视角
+// 的回包，也不会漏掉失败时上游返回的 error 体。
+//
+// 体积：max 与上下文预算同源（request_archive_context_max_kb），超限截断并置
+// truncated——这里是「够排查」而不是「完整存档」，绝不因为开日志把进程内存吃穿。
+type respCapture struct {
+	buf       bytes.Buffer
+	max       int
+	total     int
+	truncated bool
+	decided   bool
+	drop      bool
+	mode      string // "stream" / "json"
+}
+
+func newRespCapture(max int) *respCapture {
+	if max <= 0 {
+		max = contextMaxBytes
+	}
+	return &respCapture{max: max}
+}
+
+// capture 按 Content-Type 决定收不收（只收 JSON 与 SSE），再按上限累积。
+// 二进制回包（audio/speech 的 mp3、图片文件）直接丢弃：既没法展示，落盘还只是噪音。
+func (c *respCapture) capture(contentType string, p []byte) {
+	if c == nil {
+		return
+	}
+	if !c.decided && len(p) > 0 {
+		c.decided = true
+		ct := strings.ToLower(contentType)
+		switch {
+		case strings.Contains(ct, "text/event-stream"):
+			c.mode = "stream"
+		case strings.Contains(ct, "json"):
+			c.mode = "json"
+		default:
+			c.drop = true
+		}
+	}
+	if c.drop || len(p) == 0 {
+		return
+	}
+	c.total += len(p)
+	room := c.max - c.buf.Len()
+	if room <= 0 {
+		c.truncated = true
+		return
+	}
+	if len(p) > room {
+		// 截断点可能落在多字节字符中间（中文回包很常见）：退到最近的字符起点，
+		// 否则面板里会是一个替换符——排查时看不出是「截断」还是「原文就坏了」。
+		cut := room
+		for cut > 0 && !utf8.RuneStart(p[cut]) {
+			cut--
+		}
+		c.buf.Write(p[:cut])
+		c.truncated = true
+		return
+	}
+	c.buf.Write(p)
+}
+
 // responseObserver 捕获 handler 实际写出的 HTTP 状态，同时保留 Flusher/Unwrap，
 // 避免破坏 SSE 逐帧刷新。
 type responseObserver struct {
 	http.ResponseWriter
 	status int
+	// capture 非 nil 时抄一份回包给事件归档（见 respCapture）。
+	capture func(contentType string, p []byte)
 }
 
 func (o *responseObserver) WriteHeader(code int) {
@@ -843,6 +925,9 @@ func (o *responseObserver) WriteHeader(code int) {
 func (o *responseObserver) Write(p []byte) (int, error) {
 	if o.status == 0 {
 		o.status = http.StatusOK
+	}
+	if o.capture != nil {
+		o.capture(o.Header().Get("Content-Type"), p)
 	}
 	return o.ResponseWriter.Write(p)
 }

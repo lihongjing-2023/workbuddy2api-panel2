@@ -1,9 +1,10 @@
 // Package reqlog 记录脱敏的请求级指标与可选 JSONL 归档。
 //
 // 内存指标有界保存最近 100 条并维护进程级计数；磁盘归档只写请求元数据，
-// 不写响应正文、Authorization 或其它凭证。可选的调用来源（客户端 IP / User-Agent，
-// 见 Event.ClientIP/UserAgent）与会话上下文（见 Event.Context）都由 server 按配置
-// 开关决定是否填充——提示词默认不落盘。
+// 不写 Authorization 或其它凭证。可选的调用来源（客户端 IP / User-Agent，
+// 见 Event.ClientIP/UserAgent）、会话上下文（见 Event.Context）与响应回包
+// （见 Event.Response）都由 server 按配置开关决定是否填充——提示词与模型输出
+// 都是用户数据，默认不落盘。
 // 归档队列满时丢弃并计数，不允许日志写盘阻塞模型请求。
 package reqlog
 
@@ -141,6 +142,28 @@ type Event struct {
 	// 这是用户数据：默认不开，开了等于把提示词落到 state 目录的归档文件里。
 	Context json.RawMessage `json:"context,omitempty"`
 
+	// ── 响应回包（面板「请求事件日志 → 响应内容」）───────────────────────
+	// 记录的是**客户端实际收到的那段回包原文**：非流式 = 响应 JSON，流式 = SSE
+	// 帧原文（含 event:/data: 行）。与 Context 同一个开关（logging.request_archive_context）
+	// 决定是否填充，关了就不记——响应里同样有模型输出与工具入参，属于用户数据。
+	//
+	// 刻意用 string 而不是 json.RawMessage：流式原文不是合法 JSON，RawMessage 会在
+	// json.Marshal 时直接报错，整条事件都会写不进归档。
+	Response string `json:"response,omitempty"`
+	// ResponseMode 回包形态：stream（SSE）/ json（普通响应体）/ 空（没记到）。
+	// 面板按它决定「流式按帧看、非流式按结构看」，不靠内容猜。
+	ResponseMode string `json:"response_mode,omitempty"`
+	// ResponseBytes 回包原始字节数（**截断前**）。被截断时它大于 len(Response)，
+	// 面板据此提示「只看到前 N 字节」。
+	ResponseBytes int `json:"response_bytes,omitempty"`
+	// ResponseTruncated 是否因体积上限被截断（流式截断后仍是前缀帧；非流式截断后
+	// 多半已不是合法 JSON，面板回落成原文展示）。
+	ResponseTruncated bool `json:"response_truncated,omitempty"`
+	// HasResponse 面板**列表**用的派生标记：列表不带回包正文（一条最大几百 KB，
+	// 1000 条就是几百 MB），只告诉前端「这条有响应可看」，点行时再按 RequestID
+	// 取详情（见 Recorder.Find / panel request_detail）。只在列表副本上赋值，不落盘。
+	HasResponse bool `json:"has_response,omitempty"`
+
 	// ── 粘性会话索引（面板「运行日志 → 粘性会话」）───────────────────────
 	// 只记标识与形状，不记消息正文：StickyKey 是会话键（客户端 conversation_id /
 	// prompt_cache_key / 网关派生键），Msg* 是消息条数与内容摘要（hash），
@@ -198,6 +221,8 @@ type Filter struct {
 	Model     string
 	ClientIP  string
 	UserAgent string
+	// RequestID 请求 ID：**精确**等值（面板点行取响应详情用）。空 = 不筛。
+	RequestID string
 	// StickyKey 粘性会话键：**精确**等值（不是包含）——会话键是随机串/哈希，
 	// 包含匹配会把不相干的会话捞进来，而「同一个粘性会话」必须唯一确定。
 	StickyKey string
@@ -334,6 +359,39 @@ func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
 		return nil, nil
 	}
 	return r.archive.read(limit, filter)
+}
+
+// Find 按请求 ID 返回**完整**事件（含 Context / Response）。
+//
+// 面板列表刻意不带回包正文（一条可达几百 KB），点行时才用本方法取单条详情：
+// 先查内存环（最新请求可能还没落盘，见 stickyMerge 的同一理由），再按时间窗
+// 扫归档——归档按天分片，from/to 给定时只读区间内的文件，不会为点开一条请求
+// 解析整个 100MB 归档。from/to 是闭区间，零值 = 该侧不设界（调用方通常传
+// 「事件时间 ±1h」，跨零点的边界事件也能覆盖到）。
+func (r *Recorder) Find(requestID string, from, to time.Time) (Event, bool, error) {
+	if r == nil || strings.TrimSpace(requestID) == "" {
+		return Event{}, false, nil
+	}
+	r.mu.Lock()
+	for _, e := range r.recent {
+		if e.RequestID == requestID {
+			r.mu.Unlock()
+			return e, true, nil
+		}
+	}
+	r.mu.Unlock()
+	// limit=1：请求 ID 唯一，找到一条即可；read() 的「集满即停」随后会在换到更早
+	// 日期文件时短路，不必把整个归档解析完。
+	rows, err := r.ReadArchive(1, Filter{RequestID: requestID, From: from, To: to})
+	if err != nil {
+		return Event{}, false, err
+	}
+	for _, e := range rows {
+		if e.RequestID == requestID {
+			return e, true, nil
+		}
+	}
+	return Event{}, false, nil
 }
 
 // stickyScanMax 聚合粘性会话索引时最多扫描的事件条数（归档 + 内存环）。
@@ -1062,6 +1120,9 @@ func readFile(path string, filter Filter) ([]Event, int, error) {
 }
 
 func (f Filter) match(e Event) bool {
+	if f.RequestID != "" && e.RequestID != f.RequestID {
+		return false
+	}
 	if f.Outcome != "" && e.Outcome != f.Outcome {
 		return false
 	}
