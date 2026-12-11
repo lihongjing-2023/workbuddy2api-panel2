@@ -429,3 +429,54 @@ func TestDeriveCacheKeyGivesUserIDClientsPerConversationSlots(t *testing.T) {
 		t.Fatal("不同 user_id 的同一段内容必须分槽（#234 跨用户碰撞）")
 	}
 }
+
+// TestExtractKeyModeSystemOnly system_only 口径：派生键只看第一条 system 消息，
+// 不再要求首条 user；默认口径保持原行为。
+func TestExtractKeyModeSystemOnly(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"第一问"}]}`)
+	body2 := []byte(`{"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"另一个话题"}]}`)
+
+	k1 := ExtractKey(body)
+	k1b := ExtractKey(body2)
+	if k1 == "" || k1b == "" {
+		t.Fatal("默认口径应能派生键")
+	}
+	if k1 == k1b {
+		t.Fatal("默认口径下首条 user 变化必须改键")
+	}
+
+	s1 := ExtractKeyMode(body, true)
+	s1b := ExtractKeyMode(body2, true)
+	if s1 == "" {
+		t.Fatal("system_only 口径应能派生键")
+	}
+	if s1 != s1b {
+		t.Fatalf("system_only 口径下首条 user 变化不应改键：%s vs %s", s1, s1b)
+	}
+	if s1 == k1 {
+		t.Fatal("两种口径的键不应相同")
+	}
+	// 缓存槽派生同口径。
+	if got := DeriveCacheKeyMode(body, true); got != s1 {
+		t.Fatalf("DeriveCacheKeyMode 应与 ExtractKeyMode 同口径：%s vs %s", got, s1)
+	}
+	// system 内容变化 → 键变化（system 才是真正的维度）。
+	body3 := []byte(`{"messages":[{"role":"system","content":"SYS2"},{"role":"user","content":"第一问"}]}`)
+	if ExtractKeyMode(body3, true) == s1 {
+		t.Fatal("system 变化必须改键")
+	}
+	// 没有 system：system_only 不派生（退回普通轮换）。
+	noSys := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	if got := ExtractKeyMode(noSys, true); got != "" {
+		t.Fatalf("无 system 时 system_only 应返回空串，got=%q", got)
+	}
+	// 显式会话键不受影响。
+	explicit := []byte(`{"conversation_id":"c-1","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
+	if got := ExtractKeyMode(explicit, true); got != "c-1" {
+		t.Fatalf("显式会话键必须优先，got=%q", got)
+	}
+	// 默认口径零回归：ExtractKey == ExtractKeyMode(body, false)。
+	if ExtractKey(body) != ExtractKeyMode(body, false) || DeriveCacheKey(body) != DeriveCacheKeyMode(body, false) {
+		t.Fatal("默认口径必须与旧行为一致")
+	}
+}

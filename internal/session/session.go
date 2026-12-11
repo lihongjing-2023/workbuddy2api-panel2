@@ -565,7 +565,17 @@ func TooLongForStick(body []byte, max int) bool {
 	return n > max
 }
 
-func ExtractKey(body []byte) string {
+func ExtractKey(body []byte) string { return ExtractKeyMode(body, false) }
+
+// ExtractKeyMode 同 ExtractKey，systemOnly=true 时派生键只看第一条 system 消息
+// （不要求首条 user）。
+//
+// 为什么需要这个开关：调用方大量任务只有「一条固定 system + 一条 user」，首条 user
+// 每次都不同 → 派生键每轮都变 → 粘性名存实亡，每轮换一个号、固定前缀缓存全 miss。
+// 改成只看 system 后，同一 system 前缀的请求稳定落到同一个号，前缀缓存才谈得上复用。
+// 代价：不同会话只要 system 相同就会共享同一个绑定号（不再按首条 user 分散），
+// 且没有 system 的请求仍然不派生（退回普通轮换）。默认关闭，按需开启。
+func ExtractKeyMode(body []byte, systemOnly bool) string {
 	if len(body) == 0 {
 		return ""
 	}
@@ -609,7 +619,7 @@ func ExtractKey(body []byte) string {
 	if hasUserIDKey(obj) {
 		return ""
 	}
-	return deriveKey(obj)
+	return deriveKeyMode(obj, systemOnly)
 }
 
 // explicitSessionKey 单遍扫描读 5 个显式会话键（顺序与 ExtractKey 一致：
@@ -664,7 +674,11 @@ const derivedKeyPrefix = "d-"
 // （buildCacheKey(uid, "")），同一账号上所有对话互相覆盖前缀缓存——交错对话时每个
 // 切换点都是一次大前缀全 miss（实测上报：glm-5.3 120k 上下文周期性命中 0.2%）。
 // 缓存槽按对话隔离与账号绑定是两件事：本函数只影响前者，粘性绑定仍看 ExtractKey。
-func DeriveCacheKey(body []byte) string {
+func DeriveCacheKey(body []byte) string { return DeriveCacheKeyMode(body, false) }
+
+// DeriveCacheKeyMode 同 DeriveCacheKey，systemOnly=true 时只按第一条 system 消息派生
+// （与 ExtractKeyMode 同口径，缓存槽与粘性绑定保持一致）。
+func DeriveCacheKeyMode(body []byte, systemOnly bool) string {
 	if len(body) == 0 {
 		return ""
 	}
@@ -673,7 +687,7 @@ func DeriveCacheKey(body []byte) string {
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return ""
 	}
-	return deriveKey(obj)
+	return deriveKeyMode(obj, systemOnly)
 }
 
 // deriveKey 从消息内容派生稳定会话键：SHA-256(system 文本 + 首条 user 文本) 前 16 字节。
@@ -684,7 +698,12 @@ func DeriveCacheKey(body []byte) string {
 //   - 同一会话多轮请求 → 同一键 → 稳定粘住同一账号（上游 prompt 缓存命中）。
 //
 // 取不到用户文本（纯图片等）时返回空串：不粘性，退回普通轮换（安全降级）。
-func deriveKey(obj map[string]any) string {
+func deriveKey(obj map[string]any) string { return deriveKeyMode(obj, false) }
+
+// deriveKeyMode 派生键的可选口径：systemOnly=true 时只看第一条 system 消息，
+// 不要求首条 user（调用方大量「固定 system + 单条 user」的任务首条 user 每轮都变，
+// 按 user 派生等于每轮换号、固定前缀缓存必然 miss）。没有 system 时仍返回空串。
+func deriveKeyMode(obj map[string]any, systemOnly bool) string {
 	msgs, ok := obj["messages"].([]any)
 	if !ok || len(msgs) == 0 {
 		return ""
@@ -709,9 +728,19 @@ func deriveKey(obj map[string]any) string {
 				firstUserText = userContentSignature(msg["content"])
 			}
 		}
+		if systemOnly && systemText != "" {
+			break // 只看 system：拿到就停，不必遍历长历史
+		}
 		if firstUserText != "" && systemText != "" {
 			break // 都已拿到：停止遍历长历史
 		}
+	}
+	if systemOnly {
+		if systemText == "" {
+			return "" // 没有 system：无从归属，退回普通轮换
+		}
+		sum := sha256.Sum256([]byte(callerIDOf(obj) + "\x00" + systemText))
+		return derivedKeyPrefix + hex.EncodeToString(sum[:16])
 	}
 	if firstUserText == "" {
 		return "" // 无用户消息：无从归属会话

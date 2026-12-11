@@ -1045,6 +1045,16 @@ type Client struct {
 	// 不可变副本，读侧永不加锁，也无数据竞争。
 	effortPolicy atomic.Pointer[EffortPolicy]
 
+	// cacheWarmPolicy 缓存预热策略（config cache_warmup 节，见 cache_warmup.go）：
+	// 同 effortPolicy 的口径——面板保存热更新，读侧只读快照。
+	cacheWarmPolicy atomic.Pointer[CacheWarmupPolicy]
+	// cacheWarmMu 保护预热热度/账号状态表；网络 I/O 不在锁内。
+	cacheWarmMu      sync.Mutex
+	cacheWarmHot     map[string]*cacheWarmHot  // 跨账号热度（域|模型|system 哈希）
+	cacheWarmAcct    map[string]*cacheWarmAcct // 账号级预热状态
+	cacheWarmLast    map[string]string         // (账号|域|模型) → 最近一次账号键
+	cacheWarmRunning atomic.Int32
+
 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 	// 空 = 默认官方形态：chat/refresh/FetchModels 走
 	// `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cliVer>`；billing 走 `WorkBuddy/<ver>`
@@ -1342,6 +1352,13 @@ func (c *Client) brandScopeGlobal() bool {
 // 返回改写后的请求体、客户端原始请求档位与本次实际生效档位
 // （requested 与 effective 的区别见 prepareBodyOpt 注释；issue #43）。
 func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID, traceID string) ([]byte, string, string) {
+	out, requested, effort, _ := c.prepareBodyWithWarm(body, realm, uid, conversationID, convReqID, traceID)
+	return out, requested, effort
+}
+
+// prepareBodyWithWarm 同 prepareBody，额外返回「发真实请求前需要先预热」的计划
+// （nil = 不需要；见 cache_warmup.go）。测试与旧调用点继续用 prepareBody。
+func (c *Client) prepareBodyWithWarm(body []byte, realm, uid, conversationID, convReqID, traceID string) ([]byte, string, string, *cacheWarmPlan) {
 	body = prepareKimiTools(body, realm)
 	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
 	maxOut := c.modelMaxOutSnapshot(realm)
@@ -1358,7 +1375,10 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID,
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
+	out, requested, effort := prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
+	// 缓存预热锚点（见 cache_warmup.go）：策略未启用/模型不在清单内时零改动原样返回。
+	out, plan := c.applyCacheWarmAnchor(out, realm, uid)
+	return out, requested, effort, plan
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1854,7 +1874,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		ctx = context.Background()
 	}
 	prepStart := time.Now()
-	prepared, requested, effort := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta))
+	prepared, requested, effort, warmPlan := c.prepareBodyWithWarm(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta))
 	if timing != nil {
 		// Zero means unmeasured; coarse clocks can report zero for completed work.
 		timing.Prep += max(time.Since(prepStart), time.Nanosecond)
@@ -1863,6 +1883,25 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	}
 	if c.globalOn(a) {
 		prepared = ensureConsoleSystem(prepared)
+	}
+	// 缓存预热：本账号还没预热过这条固定前缀、且前缀已热 → 先发预热串（system+锚点），
+	// 再发真实请求（system+锚点+真实消息），让真实请求直接吃到前缀缓存。
+	// 失败只记日志，不影响真实请求（见 cache_warmup.go）。
+	if warmPlan != nil {
+		c.prewarmBeforeSend(ctx, a, meta, warmPlan)
+	}
+	return c.sendPrepared(ctx, a, prepared, clientIP, meta, timing)
+}
+
+// sendPrepared 把**已改写好**的出站 body 发给上游（ChatStreamContext 的发送半边）。
+//
+// 拆出来是为了缓存预热（见 cache_warmup.go）：预热串由网关自己构造，必须按原样
+// 字节发出——再过一遍 prepareBody 会让思考档位策略把「关思考」改写掉、也会给锚点
+// 重新标注会话轮级字段，前缀与真实请求对不上就白预热了。
+// 除 body 来源外，行为与原 ChatStreamContext 的发送循环逐字节一致。
+func (c *Client) sendPrepared(ctx context.Context, a *auth.Auth, prepared []byte, clientIP string, meta ChatMeta, timing *ChatTiming) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +

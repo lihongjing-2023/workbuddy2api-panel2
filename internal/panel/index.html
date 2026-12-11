@@ -2282,6 +2282,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <code>features.three_d_auto_token</code> 并重启。</div>
             <div class="switch"><span class="lb">会话粘性路由</span>
               <input type="checkbox" name="session_sticky_enabled"></div>
+            <div class="switch" style="margin-top:10px"><span class="lb">粘性键只看第一个 system</span>
+              <input type="checkbox" name="session_sticky_system_only"></div>
+            <div class="hint" style="margin-top:6px">开启后派生会话键只取第一条 system 消息、不再要求首条 user。适用「固定 system + 单条 user」的任务：首条 user 每轮都变时，按 user 派生等于每轮换号、固定前缀缓存全 miss。代价：system 相同的不同会话会共享同一个绑定号；没有 system 的请求仍不派生（退回普通轮换）；显式会话键（conversation_id 等）不受影响。<strong>改动需重启生效</strong></div>
             <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
           </div>
         </div>
@@ -2315,6 +2318,26 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label class="fld"><span class="lb">no_think 隐藏开关模型</span>
               <input name="thinking_no_think_models" placeholder="cn:hy4flash-free, cn:hy4flash">
               <span class="hint">手动维护「只认私有值 no_think 的模型」清单（逗号/空白分隔；裸名两域生效，cn: / global: 只在该域），例如 cn:hy4flash-free、cn:hy4flash。实测这类模型只认 reasoning_effort 取字符串 "no_think"，off/none/thinking.type=disabled 都不生效（仍返回 240 思考 token），而 deepseek 收到 no_think 会直接 400。清单有两个作用：① 这些模型在「模型与档位」页「网关档位」列出现 no_think 选项；② 出站时把「关闭思考」按实际出站模型翻译成它认的形态——客户端按 deepseek 口径发的 off/disabled 经模型映射落到 hy4 时会换成 no_think，反之 no_think 落到 deepseek 会换成 off。映射链里凡是会接住关闭思考请求的模型都要列进来。保存即热生效</span></label>
+          </div>
+        </div>
+
+        <div class="box">
+          <header><h3>缓存预热</h3></header>
+          <div class="pad">
+            <div class="switch"><span class="lb">启用缓存预热</span>
+              <input type="checkbox" name="cache_warmup_enabled"></div>
+            <label class="fld"><span class="lb">预热模型清单</span>
+              <input name="cache_warmup_models" placeholder="cn:hy4flash-free, cn:hy4flash">
+              <span class="hint">手动维护「需要预热固定前缀缓存的模型」清单（逗号/空白分隔；裸名两域生效，cn: / global: 只在该域），语法同 no_think 清单。清单为空 = 整条链路零改动。命中条件：同一 system 前缀在窗口内出现达到阈值、且本次 <code>prompt_cache_hit_tokens == 0</code>、且尚未预热 → 异步发预热请求（连发 2 次：第 1 次落盘，第 2 次确认命中）。预热串 = 前导 system 块 + 固定锚点 user 消息，<code>max_tokens=1</code> 且关思考（清单内模型写 <code>reasoning_effort=no_think</code>，其余写 off）。保存即热生效</span></label>
+            <label class="fld"><span class="lb">锚点内容</span>
+              <input name="cache_warmup_anchor" placeholder="start">
+              <span class="hint">插在前导 system 块之后的一条固定 user 消息。必须非空且固定：空串不落盘、assistant 角色不落盘，内容一变即视为新前缀（system/锚点里都不要放时间戳、nonce、随机 ID）。留空回落 <code>start</code>。无前导 system 的请求不插锚点、不预热</span></label>
+            <label class="fld"><span class="lb">触发次数阈值</span>
+              <input type="number" name="cache_warmup_threshold" min="1" max="100" step="1" placeholder="3">
+              <span class="hint">同一 system 前缀在时间窗内出现多少次才触发预热；留空/≤0 回落 3</span></label>
+            <label class="fld"><span class="lb">计数时间窗（秒）</span>
+              <input type="number" name="cache_warmup_window_seconds" min="1" max="3600" step="1" placeholder="60">
+              <span class="hint">窗口过期后计数归零重算；留空/≤0 回落 60</span></label>
           </div>
         </div>
 

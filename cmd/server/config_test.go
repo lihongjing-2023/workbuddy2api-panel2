@@ -1216,6 +1216,36 @@ func TestThinkingNoThinkRequiresListedModel(t *testing.T) {
 	}
 }
 
+// TestCacheWarmupNormalize 预热节归一化：清单小写去重丢空，空锚点/非正阈值/非正窗口
+// 一律回落默认（空锚点不落盘、0 阈值等于每请求都预热——都是「配了反而更糟」的笔误）。
+func TestCacheWarmupNormalize(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"cache_warmup":{"enabled":true,` +
+		`"models":[" CN:Hy4Flash-Free ","hy4flash"," CN:HY4FLASH-FREE ",""],"anchor":"  ","threshold":0,"window_seconds":-1}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !c.CacheWarmup.Enabled {
+		t.Error("enabled 应保留")
+	}
+	if got := c.CacheWarmup.Models; len(got) != 2 || got[0] != "cn:hy4flash-free" || got[1] != "hy4flash" {
+		t.Errorf("models=%v（应小写去重丢空）", got)
+	}
+	if c.CacheWarmup.Anchor != upstream.DefaultCacheWarmAnchor {
+		t.Errorf("空锚点应回落 %q，got=%q", upstream.DefaultCacheWarmAnchor, c.CacheWarmup.Anchor)
+	}
+	if c.CacheWarmup.Threshold != upstream.DefaultCacheWarmThreshold || c.CacheWarmup.WindowSeconds != upstream.DefaultCacheWarmWindowSeconds {
+		t.Errorf("阈值/窗口应回落默认：%d/%d", c.CacheWarmup.Threshold, c.CacheWarmup.WindowSeconds)
+	}
+	// 未配置该节时默认关闭且清单为空：整条链路零改动。
+	def := Default()
+	if err := def.normalize(); err != nil {
+		t.Fatalf("normalize default: %v", err)
+	}
+	if def.CacheWarmup.Enabled || len(def.CacheWarmup.Models) != 0 {
+		t.Errorf("缺省必须关闭且清单为空：%+v", def.CacheWarmup)
+	}
+}
+
 func TestThinkingEnvOverride(t *testing.T) {
 	t.Setenv("WB2A_THINKING_ENABLED", "false")
 	t.Setenv("WB2A_THINKING_DEFAULT_EFFORT", "xhigh")
@@ -1254,5 +1284,21 @@ func TestConfigExampleParses(t *testing.T) {
 	// 与 hub 的 WB_DEFAULT_REASONING_EFFORT 默认值同口径（issue #508）。
 	if !cfg.Thinking.Enabled || !cfg.Thinking.ClientPriority || cfg.Thinking.OverrideScope != "level" || cfg.Thinking.DefaultEffort != "high" {
 		t.Fatalf("unexpected example thinking defaults: %+v", cfg.Thinking)
+	}
+}
+
+// TestSessionStickySystemOnly session_sticky.system_only：粘性/缓存槽派生键只看第一条
+// system（不看首条 user）。缺省必须为 false（老配置零回归）。
+func TestSessionStickySystemOnly(t *testing.T) {
+	def := Default()
+	if def.SessionSticky.SystemOnly {
+		t.Fatal("缺省必须为 false")
+	}
+	c, err := ParseConfig([]byte(`{"session_sticky":{"system_only":true}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !c.SessionSticky.SystemOnly {
+		t.Fatal("system_only=true 应被解析")
 	}
 }

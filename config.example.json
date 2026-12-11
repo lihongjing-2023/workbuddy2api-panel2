@@ -149,6 +149,14 @@
     "model_defaults": {},
     "no_think_models": ["cn:hy4flash-free", "cn:hy4flash"]
   },
+  "cache_warmup": {
+    "_comment": "缓存预热（隐藏开关式模型清单）。enabled=false 或 models 为空 = 整条链路零改动。models 语法同 thinking.no_think_models（\"cn:xxx\"/\"global:xxx\" 精确到域，裸名两域共用）。机制：出站在前导 system 块之后插一条固定不变的 user 锚点（anchor，默认 start；必须非空——空串与 assistant 角色都不落盘），所有请求统一构造成 [system..., ANCHOR, ...真实消息]；同一 system 前缀在 window_seconds 内出现 ≥threshold 次、且本次 prompt_cache_hit_tokens == 0、且尚未预热时，异步发预热请求（messages=[system..., ANCHOR]、max_tokens=1、关思考：清单内模型写 reasoning_effort=no_think，其余写 off），连发 2 次——第 1 次落盘，第 2 次确认命中（hit>0 才算成功）。system 内容变化即重新计数、重新预热。预热走网关自发的 auxiliary 请求，不占在途名额、不进请求日志。保存即热生效。",
+    "enabled": false,
+    "models": [],
+    "anchor": "start",
+    "threshold": 3,
+    "window_seconds": 60
+  },
   "prompt": {
     "mode": "passthrough",
     "file": "",
@@ -192,7 +200,9 @@
     "ttl": "30m",
     "gc_interval": "5m",
     "history_depth": 3,
-    "max_messages": 0
+    "max_messages": 0,
+    "_comment": "system_only: 派生会话键只看第一条 system 消息、不再要求首条 user（默认 false）。适用「固定 system + 单条 user」的任务——首条 user 每轮都变时按 user 派生等于每轮换号、固定前缀缓存全 miss。代价：system 相同的不同会话共享同一个绑定号；没有 system 的请求仍不派生；显式会话键（conversation_id 等）不受影响。改动需重启生效。",
+    "system_only": false
   },
   "admin": {
     "enabled": false,

@@ -272,6 +272,13 @@ func main() {
 	up.KeepRecentRounds.Store(int64(cfg.Prompt.KeepRecentRounds))
 	// 思考档位策略（thinking 节）：启动装载，面板保存配置时经 saveConfig 热更新。
 	up.SetEffortPolicy(effortPolicyOf(cfg))
+	// 缓存预热（cache_warmup 节）：同上，启动装载 + 面板保存热更新。
+	up.SetCacheWarmupPolicy(cacheWarmupPolicyOf(cfg))
+	if cfg.CacheWarmup.Enabled && len(cfg.CacheWarmup.Models) > 0 {
+		log.Printf("缓存预热已启用：%s（锚点 %q，窗口 %ds 内出现 %d 次且本次未命中即预热）",
+			strings.Join(cfg.CacheWarmup.Models, ", "), cfg.CacheWarmup.Anchor,
+			cfg.CacheWarmup.WindowSeconds, cfg.CacheWarmup.Threshold)
+	}
 	if cfg.Thinking.Enabled {
 		priority := "客户端优先（只在缺档时补默认档）"
 		if !cfg.Thinking.ClientPriority {
@@ -639,6 +646,7 @@ func main() {
 		Session:           sessRouter,
 		StickyCount:       sessCount,
 		StickyMaxMessages: cfg.SessionSticky.MaxMessages,
+		StickySystemOnly:  cfg.SessionSticky.SystemOnly,
 		RedisMode:         redisMode,
 		SoftCooldown:      cfg.SoftRateDur,
 		Panel:             pn,
@@ -1023,6 +1031,22 @@ func effortPolicyOf(cfg *Config) *upstream.EffortPolicy {
 	}
 }
 
+// cacheWarmupPolicyOf 把 config cache_warmup 节转成 upstream 运行时策略。
+// 与 effortPolicyOf 同口径：启动装配与面板保存后热更新共用这一个入口，
+// 各写一份字面量必然只接一处。
+func cacheWarmupPolicyOf(cfg *Config) *upstream.CacheWarmupPolicy {
+	if cfg == nil {
+		return nil
+	}
+	return &upstream.CacheWarmupPolicy{
+		Enabled:       cfg.CacheWarmup.Enabled,
+		Models:        cfg.CacheWarmup.Models,
+		Anchor:        cfg.CacheWarmup.Anchor,
+		Threshold:     cfg.CacheWarmup.Threshold,
+		WindowSeconds: cfg.CacheWarmup.WindowSeconds,
+	}
+}
+
 // updateSettingsFrom 把 config 的 update 段翻成 updater.Settings（issue #198）。
 //
 // 单独抽成函数是因为「启动装配」与「配置保存后热更新」两处必须用同一口 IO——
@@ -1168,6 +1192,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
+	// 缓存预热热生效：清单/锚点/阈值/窗口变化后下一次 chat 即按新策略（计数表随之重置）。
+	up.SetCacheWarmupPolicy(cacheWarmupPolicyOf(newCfg))
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
@@ -1281,6 +1307,7 @@ func restartRequiredFields(current, next *Config) []string {
 	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
 	changed("session_sticky.max_messages", current.SessionSticky.MaxMessages, next.SessionSticky.MaxMessages)
+	changed("session_sticky.system_only", current.SessionSticky.SystemOnly, next.SessionSticky.SystemOnly)
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)

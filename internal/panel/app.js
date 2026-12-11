@@ -2269,6 +2269,7 @@ const CFG_MAP = {
   embeddings_enabled: ['features', 'embeddings_enabled'],
   three_d_enabled: ['features', 'three_d_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
+  session_sticky_system_only: ['session_sticky', 'system_only'],
   request_client_info: ['logging', 'request_client_info'],
   request_archive_context: ['logging', 'request_archive_context'],
   request_archive_context_max_kb: ['logging', 'request_archive_context_max_kb'],
@@ -2280,6 +2281,11 @@ const CFG_MAP = {
   thinking_enabled: ['thinking', 'enabled'],
   thinking_default_effort: ['thinking', 'default_effort'],
   thinking_no_think_models: ['thinking', 'no_think_models'],
+  cache_warmup_enabled: ['cache_warmup', 'enabled'],
+  cache_warmup_models: ['cache_warmup', 'models'],
+  cache_warmup_anchor: ['cache_warmup', 'anchor'],
+  cache_warmup_threshold: ['cache_warmup', 'threshold'],
+  cache_warmup_window_seconds: ['cache_warmup', 'window_seconds'],
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
   global_chat_base: ['global', 'chat_base'], global_billing_base: ['global', 'billing_base'],
 };
@@ -2400,7 +2406,7 @@ function collectConfig() {
       }
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。
       // 白名单同款语义（issue #68）：空串显式发空数组 = 关闭白名单。
-      else if (name === 'models_hidden' || name === 'models_allowed' || name === 'thinking_no_think_models') v = raw.split(/[,，\s]+/).filter(Boolean);
+      else if (name === 'models_hidden' || name === 'models_allowed' || name === 'thinking_no_think_models' || name === 'cache_warmup_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
       else if (name === 'ip_blacklist') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 模型映射：条目用分号/换行分隔；值里用 | 分隔多个候选，按顺序降级。

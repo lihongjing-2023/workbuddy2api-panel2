@@ -51,6 +51,11 @@ type Config struct {
 	// 见 session.TooLongForStick：超长 body 在长连接上更易断连，钉死同号会让重试
 	// 重演失败。默认关闭——开启后这类对话每轮 miss 前缀缓存。
 	StickyMaxMessages int
+	// StickySystemOnly 粘性/缓存槽的派生键只看第一条 system 消息（不看首条 user）。
+	// config session_sticky.system_only，默认 false。开启后同一 system 前缀的请求
+	// 稳定落到同一个号（固定前缀缓存才谈得上复用）；代价是 system 相同的不同会话
+	// 共享一个绑定号。显式会话键（conversation_id 等）不受影响。
+	StickySystemOnly bool
 	// RedisMode 观测字段（"upstash" / "noop"），供 /status 透出。
 	RedisMode    string
 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
@@ -1660,14 +1665,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
-	sessKey := session.ExtractKey(body)
+	sessKey := session.ExtractKeyMode(body, h.cfg.StickySystemOnly)
 	// 缓存槽会话段：sessKey 优先；sessKey 为空（典型是只发 user_id 的客户端，见
 	// session.ExtractKey 的 anti-monopoly 闸）时用内容派生键——否则这些客户端的
 	// prompt_cache_key 退化成每账号一个常量槽，同账号上多段对话互相覆盖前缀缓存
 	// （issue #5：glm-5.3 大上下文周期性命中率掉到 0.2%）。
 	cacheKeyID := sessKey
 	if cacheKeyID == "" {
-		cacheKeyID = session.DeriveCacheKey(body)
+		cacheKeyID = session.DeriveCacheKeyMode(body, h.cfg.StickySystemOnly)
 	}
 	// 账号粘性也认这个派生键：上游前缀缓存按账号隔离（cache_key 里掺 uid），
 	// 账号一换就是全量 miss。只发 user_id 的客户端（ExtractKey 的 anti-monopoly
@@ -2852,6 +2857,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if st.hasCache {
 				cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
 			}
+			// 缓存预热兜底（见 upstream/cache_warmup.go）：主路径是**出站前**先预热
+			// （upstream 内部同步做）；这里只在「出站前没预热成、本次仍 hit=0」时异步补一次，
+			// hit>0 则把该账号标记为已预热。预热走网关自发的 auxiliary 请求，
+			// 不占在途名额、不进请求日志。
+			if h.cfg.Upstream != nil {
+				h.cfg.Upstream.NoteCacheWarmupOutcome(acct, realm, served, chatMeta, int64(st.cacheHit), st.hasCache)
+			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
 			if hasCredit {
@@ -2997,6 +3009,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		served := attemptModel(curModel, bareModel, peek.Model)
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+		}
+		// 缓存预热兜底：与流式路径同口径（见上方流式分支的注释）。
+		if h.cfg.Upstream != nil {
+			h.cfg.Upstream.NoteCacheWarmupOutcome(acct, realm, served, chatMeta, int64(st.cacheHit), st.hasCache)
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {

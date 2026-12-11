@@ -522,6 +522,23 @@ type Config struct {
 		NoThinkModels []string `json:"no_think_models,omitempty"`
 	} `json:"thinking"`
 
+	// CacheWarmup 缓存预热（隐藏开关式模型清单，见 internal/upstream/cache_warmup.go）。
+	// 面板保存后经 upstream.Client.SetCacheWarmupPolicy 热生效，无需重启。
+	CacheWarmup struct {
+		// Enabled 总开关。false = 不插锚点、不计数、不预热（与没有该功能完全一致）。
+		Enabled bool `json:"enabled"`
+		// Models 手动维护的预热模型清单（"cn:xxx" / "global:xxx" 精确到域，裸名两域共用），
+		// 语法与 thinking.no_think_models 一致。清单为空时整条链路零改动。
+		Models []string `json:"models,omitempty"`
+		// Anchor 固定锚点内容（插在前导 system 块之后的 user 消息）；空回落 "start"。
+		// 必须非空且固定：空串不落盘，内容变化即视为新前缀。
+		Anchor string `json:"anchor,omitempty"`
+		// Threshold 同一 system 在窗口内出现多少次才触发预热；<=0 回落 3。
+		Threshold int `json:"threshold,omitempty"`
+		// WindowSeconds 计数时间窗（秒）；<=0 回落 60。
+		WindowSeconds int `json:"window_seconds,omitempty"`
+	} `json:"cache_warmup"`
+
 	Prompt struct {
 		// Mode passthrough（默认）= 透传客户端原始 system（降级重试仍会切到 Degraded）；
 		// custom = 网关用自有系统提示词替换客户端 system/developer；
@@ -657,6 +674,12 @@ type Config struct {
 		// MaxMessages 消息条数超过该值的请求不参与粘性绑定（池内轮换），默认 0 = 不限。
 		// 只给「超大 body 稳定复现断连」的部署用；开启后这类对话每轮 miss 前缀缓存。
 		MaxMessages int `json:"max_messages"`
+		// SystemOnly 派生会话键只看第一条 system 消息（不看首条 user），默认 false。
+		// 场景：调用方大量任务只有「固定 system + 单条 user」，首条 user 每轮都不同 →
+		// 派生键每轮都变 → 粘性名存实亡、每轮换号、固定前缀缓存全 miss。开启后同一
+		// system 前缀的请求稳定落到同一个号。代价：system 相同的不同会话共享一个绑定号；
+		// 没有 system 的请求仍不派生（退回普通轮换）；显式会话键不受影响。
+		SystemOnly bool `json:"system_only"`
 	} `json:"session_sticky"`
 
 	// Jitter 在 schedule 里。下面几段缺省关闭，旧配置行为不变。
@@ -1246,6 +1269,27 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_THINKING_NO_THINK_MODELS"); v != "" {
 		c.Thinking.NoThinkModels = strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
 	}
+	if v := os.Getenv("WB2A_CACHE_WARMUP_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.CacheWarmup.Enabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_CACHE_WARMUP_MODELS"); v != "" {
+		c.CacheWarmup.Models = strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+	}
+	if v := os.Getenv("WB2A_CACHE_WARMUP_ANCHOR"); v != "" {
+		c.CacheWarmup.Anchor = v
+	}
+	if v := os.Getenv("WB2A_CACHE_WARMUP_THRESHOLD"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.CacheWarmup.Threshold = n
+		}
+	}
+	if v := os.Getenv("WB2A_CACHE_WARMUP_WINDOW_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.CacheWarmup.WindowSeconds = n
+		}
+	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
 	}
@@ -1339,6 +1383,11 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_THINKING_CLIENT_PRIORITY", "thinking.client_priority", "bool"},
 		{"WB2A_THINKING_OVERRIDE_SCOPE", "thinking.override_scope", ""},
 		{"WB2A_THINKING_NO_THINK_MODELS", "thinking.no_think_models", ""},
+		{"WB2A_CACHE_WARMUP_ENABLED", "cache_warmup.enabled", "bool"},
+		{"WB2A_CACHE_WARMUP_MODELS", "cache_warmup.models", ""},
+		{"WB2A_CACHE_WARMUP_ANCHOR", "cache_warmup.anchor", ""},
+		{"WB2A_CACHE_WARMUP_THRESHOLD", "cache_warmup.threshold", "int"},
+		{"WB2A_CACHE_WARMUP_WINDOW_SECONDS", "cache_warmup.window_seconds", "int"},
 		{"WB2A_EXPIRING_SOON", "pool.expiring_soon", ""}, {"WB2A_PREFER_EXPIRING", "pool.prefer_expiring", "bool"},
 		{"WB2A_SCHEDULE_JITTER_MINUTES", "schedule.jitter_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MINUTES", "schedule.account_spread_minutes", "int"},
@@ -1399,6 +1448,9 @@ func (c *Config) normalize() error {
 		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
 	}
 	if err = c.normalizeThinking(); err != nil {
+		return err
+	}
+	if err = c.normalizeCacheWarmup(); err != nil {
 		return err
 	}
 	// 入站黑名单逐项校验（issue #244）：写错的条目静默跳过等于假安全——运维以为
@@ -1890,6 +1942,27 @@ func normalizeNoThinkModels(in []string) []string {
 		return nil
 	}
 	return out
+}
+
+// normalizeCacheWarmup 校验并规范化 cache_warmup 节（缓存预热）。
+//
+// 锚点必须非空：空串的 user 消息不落盘（实测），等于把预热做成纯 system 串——
+// 那是最典型的「永远 0 命中」形态，故空值直接回落默认而不是照单全收。
+// 阈值/窗口 <=0 无语义（0 次触发 = 每请求都预热；0 秒窗口 = 计数永不累计），
+// 统一回落默认值，避免一个笔误把预热变成请求放大器。
+func (c *Config) normalizeCacheWarmup() error {
+	c.CacheWarmup.Anchor = strings.TrimSpace(c.CacheWarmup.Anchor)
+	if c.CacheWarmup.Anchor == "" {
+		c.CacheWarmup.Anchor = upstream.DefaultCacheWarmAnchor
+	}
+	if c.CacheWarmup.Threshold <= 0 {
+		c.CacheWarmup.Threshold = upstream.DefaultCacheWarmThreshold
+	}
+	if c.CacheWarmup.WindowSeconds <= 0 {
+		c.CacheWarmup.WindowSeconds = upstream.DefaultCacheWarmWindowSeconds
+	}
+	c.CacheWarmup.Models = normalizeNoThinkModels(c.CacheWarmup.Models)
+	return nil
 }
 
 func (c *Config) normalizePrompt() error {
