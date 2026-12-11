@@ -3,6 +3,8 @@ package server
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -95,6 +97,21 @@ type chatStat struct {
 	// modelEff 模型降级（pool.model_fallback）后**实际使用**的模型（与 effort/effortReq
 	// 同一哲学：请求值与实际生效值分开记录，未降级时为空）。
 	modelEff string
+
+	// ── 粘性会话索引（面板「运行日志 → 粘性会话」）─────────────────────
+	// 只记标识与形状，不记消息正文（正文仍由 request_archive_context 开关控制）。
+	// stickyKey 参与粘性路由的会话键（截断）；stickyState 本次粘性最终去向
+	// （reqlog.Sticky*）；stickyUID 解析到的绑定号 uid8。
+	stickyKey   string
+	stickyState string
+	stickyUID   string
+	// 消息形状：条数、整段摘要、最后一条的角色/摘要/字节数。同一个粘性会话里
+	// 逐条比对即可看出「消息怎么变的」，不需要开上下文归档。
+	msgCount      int
+	msgDigest     string
+	msgLastRole   string
+	msgLastDigest string
+	msgLastLen    int
 
 	logged bool
 }
@@ -542,6 +559,51 @@ func (t *requestTrace) captureClientInfo(r *http.Request) {
 // 封顶；归档里也是同一份（超长上下文按「丢最旧的轮次」收敛，不截成半个 JSON）。
 const contextMaxBytes = 16 << 10
 
+// maxStickyKeyLen 归档保留的粘性会话键字节上限。会话键是客户端可控字符串
+// （conversation_id / prompt_cache_key），不截断就能用一条请求把归档行撑大；
+// 截断只影响展示与检索精度（超长键本就无法在面板里完整显示），不影响路由——
+// 路由用的是未截断的原键。
+const maxStickyKeyLen = 200
+
+// messageShape 提取请求体的「消息形状」：条数、整段内容摘要、最后一条消息的
+// 角色 / 内容摘要 / 字节数。ok=false 表示 body 里没有 messages（非 chat 形态）。
+//
+// 为什么不记正文：正文是用户数据，默认不落盘（见 archiveContext 的开关）。
+// 摘要足够回答「同一个粘性会话里消息怎么变的」——条数涨了、整段摘要变了、
+// 最后一条从 user 变成 assistant，都不需要看正文。
+//
+// 摘要口径：role + content 原文逐条喂 sha256，取前 12 hex（48 bit）。同一段
+// messages 恒得同值；任一条的 role 或 content 变了摘要就变。
+func messageShape(body []byte) (count int, digest, lastRole, lastDigest string, lastLen int, ok bool) {
+	if len(body) == 0 {
+		return 0, "", "", "", 0, false
+	}
+	var in struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil || len(in.Messages) == 0 {
+		return 0, "", "", "", 0, false
+	}
+	all := sha256.New()
+	for _, m := range in.Messages {
+		all.Write([]byte(m.Role))
+		all.Write([]byte{0})
+		all.Write(m.Content)
+		all.Write([]byte{0})
+	}
+	count = len(in.Messages)
+	digest = hex.EncodeToString(all.Sum(nil)[:6])
+	last := in.Messages[count-1]
+	lastRole = last.Role
+	lastLen = len(last.Content)
+	one := sha256.Sum256(append(append([]byte(last.Role), 0), last.Content...))
+	lastDigest = hex.EncodeToString(one[:6])
+	return count, digest, lastRole, lastDigest, lastLen, true
+}
+
 // archiveContext 从入站请求体里抽出会话上下文（system + messages，或出图/embedding
 // 的 prompt），供面板「请求事件日志」展开查看。开关关闭时调用方不调用本函数。
 //
@@ -699,6 +761,15 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		}
 		e.ToolsDeclared = s.toolsDeclared
 		e.ToolCalls = s.toolCalls
+		// 粘性会话索引：键 / 状态 / 绑定号 + 消息形状（条数与摘要，不含正文）。
+		e.StickyKey = s.stickyKey
+		e.StickyState = s.stickyState
+		e.StickyUID = s.stickyUID
+		e.MsgCount = s.msgCount
+		e.MsgDigest = s.msgDigest
+		e.MsgLastRole = s.msgLastRole
+		e.MsgLastDigest = s.msgLastDigest
+		e.MsgLastLen = s.msgLastLen
 	}
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent

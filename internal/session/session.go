@@ -192,6 +192,17 @@ func (r *Router) Resolve(key string) (string, bool) {
 // 对其他模型仍可用（见 pool.healthyForModel 的 softRateModel 豁免）。若只按账号级
 // 可用性校验，会话会被钉在一个"对当前模型不可用"的号上反复失败。
 func (r *Router) ResolveForModel(key, model string) (string, bool) {
+	uid, _, ok := r.ResolveForModelDetail(key, model)
+	return uid, ok
+}
+
+// ResolveForModelDetail 与 ResolveForModel 同语义，额外返回 hit：hit=true 表示
+// 本次**复用了既有绑定**（快路径首位命中，或慢路径按 MRU 历史提到一个暖号）；
+// hit=false 表示本次是新分配（该 key 无绑定 / 候选此刻全不可用）。
+//
+// 面板「运行日志 → 粘性会话」靠它回答「本次请求粘性成功了吗」——只拿到 uid 分不清
+// 「粘住了」与「又换了一个号」，而这两者对上游前缀缓存命中率的含义完全不同。
+func (r *Router) ResolveForModelDetail(key, model string) (uid string, hit bool, ok bool) {
 	now := time.Now()
 	available := r.availableSet(model)
 
@@ -202,7 +213,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	if found && !expired(e, now, r.cfg.TTL) {
 		if lead := e.lead(); lead != "" && available[lead] {
 			r.touch(key, lead, now)
-			return lead, true
+			return lead, true, true
 		}
 		// 首位不可用 → 落入慢路径，按 MRU 历史依次探测其余号（降级回暖号）。
 	}
@@ -218,14 +229,14 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 		// 按 MRU 顺序探测历史候选：首位不可用时，后面的号可能还握着这段会话的
 		// 前缀缓存（只是刚才被软冷却/占满）。命中谁就把谁提到首位——原首位留在
 		// 列表里当 fallback，等它恢复后仍可原地复用缓存。
-		for _, uid := range e2.uids {
-			if !available[uid] {
+		for _, cand := range e2.uids {
+			if !available[cand] {
 				continue
 			}
-			promoted := promote(e2.uids, uid)
+			promoted := promote(e2.uids, cand)
 			r.entries[key] = entry{uids: promoted, lastActive: now}
 			r.cfg.Store.SetBind(key, promoted[0], r.cfg.TTL)
-			return uid, true
+			return cand, true, true
 		}
 		// 全部候选「此刻」都不可用（典型：2~3 个暖号同时 inFlightFull，或一起落在
 		// 软冷却里）——这是瞬时状态，不是账号消失。★不删 entry：删掉等于把整段 MRU
@@ -237,7 +248,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 
 	uids := r.availableSlice(model)
 	if len(uids) == 0 {
-		return "", false
+		return "", false, false
 	}
 
 	// 双段策略：优先"空闲账号"（未被任何会话绑定的可用号），其次全池。
@@ -260,13 +271,13 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	if len(pool2) == 0 {
 		pool2 = uids
 	}
-	uid := pool2[hashIndex(key, len(pool2))]
+	picked := pool2[hashIndex(key, len(pool2))]
 
 	// SetBind 会覆盖旧值，无需先 DelBind（DelBind+SetBind 两个异步写无顺序保证，
 	// 反序执行会让 Redis 最终没有绑定 —— codex review）。
-	next := []string{uid}
+	next := []string{picked}
 	for _, u := range fallbackUids {
-		if u != uid {
+		if u != picked {
 			next = append(next, u)
 		}
 	}
@@ -275,8 +286,8 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 		next = r.clampDepth(next)
 	}
 	r.entries[key] = entry{uids: next, lastActive: now}
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
-	return uid, true
+	r.cfg.Store.SetBind(key, picked, r.cfg.TTL)
+	return picked, false, true
 }
 
 // promote 把 uid 移到列表首位（MRU 语义），其余顺序保持不变。

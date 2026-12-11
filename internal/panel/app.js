@@ -33,6 +33,10 @@ let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let mdLocks = [], mdRecent = [];
 let reqFilter = { q: '', outcome: '' };
 let logTab = 'events';
+// 粘性会话页的本地状态：rawStickyData 是最近一次拉回的聚合列表，
+// stickyRows 是筛选后的行序（与表格 data-st 下标一致，点行开时间线时按它取）。
+let rawStickyData = [];
+let stickyRows = [];
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
@@ -1807,8 +1811,8 @@ $('logChips').addEventListener('click', ev => {
   loadLogs();
 });
 function setLogTab(tab, reload = true) {
-  logTab = tab === 'errors' || tab === 'sys' ? tab : 'events';
-  const panes = { events: $('logPaneEvents'), errors: $('logPaneErrors'), sys: $('logPaneSys') };
+  logTab = tab === 'errors' || tab === 'sys' || tab === 'sticky' ? tab : 'events';
+  const panes = { events: $('logPaneEvents'), sticky: $('logPaneSticky'), errors: $('logPaneErrors'), sys: $('logPaneSys') };
   for (const [k, el] of Object.entries(panes)) if (el) el.hidden = k !== logTab;
   document.querySelectorAll('#logTabs button[data-ltab]').forEach(b => {
     const on = b.dataset.ltab === logTab;
@@ -1839,6 +1843,10 @@ async function loadLogs() {
         api('request_metrics?recent=0').then(renderRequestMetrics).catch(() => renderRequestMetrics({})),
         loadEvents(),
       ]);
+      return;
+    }
+    if (logTab === 'sticky') {
+      await loadStickySessions();
       return;
     }
     if (logTab === 'errors') {
@@ -5964,7 +5972,7 @@ async function loadEvents() {
     rawEventsData = [];
     eventRows = [];
     if ($('eventBadge')) $('eventBadge').textContent = '读取失败';
-    if (tb) setHTML(tb, '<tr><td colspan="13" style="text-align:center;padding:20px;color:var(--err);">' +
+    if (tb) setHTML(tb, '<tr><td colspan="14" style="text-align:center;padding:20px;color:var(--err);">' +
       (err.status === 501 ? '请求归档未开启，事件日志不可用' : '读取失败: ' + esc(err.message || String(err))) + '</td></tr>');
   }
 }
@@ -6013,7 +6021,7 @@ function renderEventTable() {
 
   eventRows = filtered;
   if (!filtered.length) {
-    setHTML(tb, '<tr><td colspan="13" style="text-align:center;padding:30px;color:var(--ink-3);">没有符合筛选条件的请求事件</td></tr>');
+    setHTML(tb, '<tr><td colspan="14" style="text-align:center;padding:30px;color:var(--ink-3);">没有符合筛选条件的请求事件</td></tr>');
     return;
   }
   const html = filtered.map((e, i) => {
@@ -6044,6 +6052,7 @@ function renderEventTable() {
 
     const reqProto = (e.mode === 'stream' || (e.path && e.path.includes('responses'))) ? 'SSE' : 'POST';
     const reqPath = (e.path || '/chat').replace(/^\/v1/, '');
+    const stickyCell = stickyEventCell(e);
 
     const durSec = ((e.duration_ms || 0) / 1000).toFixed(1) + 's';
     const ttfbSec = e.ttfb_ms ? '首字延迟 ' + ((e.ttfb_ms) / 1000).toFixed(1) + 's' : '-';
@@ -6082,6 +6091,7 @@ function renderEventTable() {
       '<td class="model-cell"><div class="m-name">' + esc(mName) + realmTag + '</div></td>' +
       '<td>' + eventEffortPill(effort, effortReq, hasEffortReq) + '</td>' +
       '<td>' + resTag + '</td>' +
+      '<td>' + stickyCell + '</td>' +
       '<td><span class="req-tag">' + esc(reqProto) + '</span><div class="req-path-sub">' + esc(reqPath) + '</div></td>' +
       '<td><div class="metric-main">' + esc(durSec) + '</div><div class="metric-sub">' + esc(ttfbSec) + '</div></td>' +
       '<td><div class="metric-main">' + esc(tpsStr) + '</div></td>' +
@@ -6094,6 +6104,34 @@ function renderEventTable() {
   }).join('');
 
   setHTML(tb, html);
+}
+
+// stickyStateMeta 粘性状态 → [配色, 文案, 说明]。未知状态原样显示（不臆测）。
+const stickyStateMeta = {
+  hit: ['ok', '命中', '本次由已绑定的账号服务：粘性成功'],
+  new: ['warn', '新会话', '该会话此前没有绑定，本次首次分配'],
+  rebind: ['warn', '重绑', '原绑定号失败或不可用，轮转到别的号成功并重绑'],
+  demoted: ['bad', '降级', '绑定号此刻不可用（冷却/占满/该模型限额/域不符），降级后回落轮换'],
+  unbound: ['bad', '解绑', '绑定结构性失效（本地日配额到线），已彻底解绑'],
+  unavailable: ['bad', '无号', '会话键有效但池里没有可用号'],
+  nokey: ['mute', '无键', '请求里提取不到会话键，本就不参与粘性'],
+  disabled: ['mute', '未启用', '粘性关闭或本请求超长被排除'],
+};
+function stickyTag(state) {
+  const m = stickyStateMeta[state] || ['mute', state || '-', ''];
+  return '<span class="sticky-tag ' + m[0] + '"' + (m[2] ? ' title="' + esc(m[2]) + '"' : '') + '>' + esc(m[1]) + '</span>';
+}
+
+// stickyEventCell 事件页「粘性」列：状态徽标 + 消息条数 + 会话键。
+// 会话键带 data-sticky-jump：点它直接打开该会话的时间线（快速检索同一个粘性会话）。
+// 升级前的老归档行没有 sticky_state 键 → 只显示 "-"，不臆测成某种状态。
+function stickyEventCell(e) {
+  if (!e || !e.sticky_state) return '<span class="sticky-sub">-</span>';
+  const msgs = e.msg_count ? ('<div class="sticky-sub">消息 ' + esc(String(e.msg_count)) + ' 条</div>') : '';
+  const key = e.sticky_key
+    ? ('<div class="sticky-sub sticky-jump" data-sticky-jump="' + esc(e.sticky_key) + '" title="' + esc(e.sticky_key) + '（点击查看该会话的消息变化时间线）">' + esc(String(e.sticky_key).slice(0, 18)) + '</div>')
+    : '';
+  return '<div class="sticky-cell">' + stickyTag(e.sticky_state) + msgs + key + '</div>';
 }
 
 // eventEffortPill 事件页「推理强度」列：「客户端要的」→「网关实际发出去的」两段显示。
@@ -6129,6 +6167,9 @@ function renderEventContext(ctx) {
 if ($('eventTableBody')) $('eventTableBody').onclick = ev => {
   const tr = ev.target.closest('tr[data-ev]');
   if (!tr) return;
+  // 点的是粘性列里的会话键：想看的是「这个会话」而不是「这条请求的上下文」，
+  // 交给文件末尾的粘性时间线监听处理，这里不弹上下文。
+  if (ev.target.closest('[data-sticky-jump]')) return;
   const e = eventRows[Number(tr.dataset.ev)] || {};
   // 标题带上请求身份：弹窗遮住表格后，否则看不出打开的是哪一条。
   $('evCtxHint').textContent = [e.time ? fmtLocalDateTime(e.time) : '', e.path, e.model].filter(Boolean).join(' · ');
@@ -8019,3 +8060,209 @@ async function runQuotaScan() {
    绑定写在别人切片里会引用到尚未定义的函数（实测 packages 用例 ReferenceError）。 */
 if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
 if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });
+
+/* ── 粘性会话索引（运行日志 → 粘性会话）──────────────────────────────
+   回答三件事：本次请求的粘性成功了吗（事件页「粘性」列的徽标）、同一个粘性会话
+   有哪些请求（这里按会话键聚合）、消息怎么变的（点行打开时间线，按时间正序）。
+
+   整块放在文件末尾：前端测试按函数边界切片跑 node（events_view 切的是 loadEvents →
+   deriveEventExecutor），写在中间会被卷进别人的切片，引用到切片外没定义的东西。 */
+
+// stickyTimelineRows 当前时间线弹窗里的事件（与表格 data-tl 下标一致，展开上下文时按它取）。
+let stickyTimelineRows = [];
+
+// stickyTimeStr 归档时间 → "MM-DD HH:MM:SS"（本地时区）；解析不了给 '-'。
+function stickyTimeStr(iso) {
+  const d = new Date(iso);
+  if (!iso || isNaN(d.getTime())) return '-';
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+// stickyDelta 数值相对上一条的变化：增 / 减 / 持平；没有上一条（或缺值）不标。
+function stickyDelta(cur, prev) {
+  if (prev == null || cur == null) return '';
+  const d = cur - prev;
+  if (d > 0) return ' <span class="up">+' + d + '</span>';
+  if (d < 0) return ' <span class="down">' + d + '</span>';
+  return ' <span class="same">±0</span>';
+}
+
+// stickyChanged 摘要相对上一条变没变：变 / 同；没有上一条（或本条没记摘要）不标。
+function stickyChanged(cur, prev) {
+  if (prev == null || !cur) return '';
+  return cur === prev ? ' <span class="same">同</span>' : ' <span class="up">变</span>';
+}
+
+// renderStickyTable 画会话列表。搜索框是本地过滤（会话键 / 账号 / 模型 / 绑定 uid）：
+// 聚合结果已经在内存里，再打一次接口只是白等。
+function renderStickyTable() {
+  const tb = $('stickyTableBody');
+  if (!tb) return;
+  const q = (($('stickyQ') || {}).value || '').trim().toLowerCase();
+  const rows = !q ? rawStickyData.slice() : rawStickyData.filter(s =>
+    String(s.key || '').toLowerCase().includes(q) ||
+    String(s.last_sticky_uid || '').toLowerCase().includes(q) ||
+    (s.accounts || []).some(a => String(a).toLowerCase().includes(q)) ||
+    (s.models || []).some(m => String(m).toLowerCase().includes(q)));
+  stickyRows = rows;
+  if ($('stickyBadge')) $('stickyBadge').textContent = '共 ' + rows.length + ' 个会话';
+  if (!rows.length) {
+    setHTML(tb, '<tr><td colspan="9" style="text-align:center;padding:30px;color:var(--ink-3);">' +
+      (rawStickyData.length ? '没有符合搜索条件的粘性会话' : '归档里还没有带粘性会话键的请求（升级前的记录没有这个字段）') + '</td></tr>');
+    return;
+  }
+  const html = rows.map((s, i) => {
+    const reqs = s.requests || 0, hits = s.hits || 0;
+    const rate = reqs ? Math.round(hits * 100 / reqs) : 0;
+    const states = Object.entries(s.states || {}).sort((a, b) => b[1] - a[1]);
+    const first = s.first_msg_count || 0, last = s.last_msg_count || 0, max = s.max_msg_count || 0;
+    const growCls = last > first ? 'up' : (last < first ? 'down' : 'same');
+    const lastState = s.last_state ? ((stickyStateMeta[s.last_state] || [0, s.last_state])[1]) : '';
+    return '<tr data-st="' + i + '" title="点击查看该会话的消息变化时间线">' +
+      '<td><span class="sticky-key" title="' + esc(s.key) + '">' + esc(s.key) + '</span>' +
+        (s.last_request_id ? '<div class="sticky-sub" title="最近一次请求的 request_id">' + esc(String(s.last_request_id).slice(0, 14)) + '</div>' : '') + '</td>' +
+      '<td><div class="sticky-delta">' + reqs + '</div><div class="sticky-sub">起 ' + esc(stickyTimeStr(s.first_time)) + '</div></td>' +
+      '<td><div class="sticky-delta"><span class="' + (hits ? 'up' : 'same') + '">' + hits + '</span> / ' + reqs + '</div>' +
+        '<div class="sticky-sub">命中率 ' + rate + '%</div></td>' +
+      '<td><div class="sticky-states">' + states.map(([st, n]) => stickyTag(st) + '<span class="sticky-sub">×' + n + '</span>').join('') + '</div>' +
+        (lastState ? '<div class="sticky-sub">最近一次：' + esc(lastState) + '</div>' : '') + '</td>' +
+      '<td><div class="sticky-delta">' + first + ' → <span class="' + growCls + '">' + last + '</span></div>' +
+        '<div class="sticky-sub">最多 ' + max + ' 条</div></td>' +
+      '<td>' + (s.last_msg_role ? '<div class="sticky-sub">' + esc(s.last_msg_role) + '</div>' : '<span class="sticky-sub">-</span>') +
+        (s.last_msg_digest ? '<div class="sticky-sub" title="最后一条消息的内容摘要">' + esc(s.last_msg_digest) + '</div>' : '') + '</td>' +
+      '<td><div class="sticky-sub">' + esc((s.accounts || []).join('、') || '-') + '</div>' +
+        (s.last_sticky_uid ? '<div class="sticky-sub">绑定 uid ' + esc(s.last_sticky_uid) + '</div>' : '') + '</td>' +
+      '<td><div class="sticky-sub">' + esc((s.models || []).join('、') || '-') + '</div></td>' +
+      '<td><div class="sticky-sub">' + esc(stickyTimeStr(s.last_time)) + '</div><div class="sticky-sub">' + esc(ago(s.last_time)) + '</div></td>' +
+    '</tr>';
+  }).join('');
+  setHTML(tb, html);
+}
+
+// loadStickySessions 拉聚合索引。区间与事件页同口径（非滚动：前端算好 from/to 发过去）。
+async function loadStickySessions() {
+  const tb = $('stickyTableBody');
+  if (!tb) return;
+  const limit = ($('stickyLimit') && $('stickyLimit').value) || '100';
+  const q = trangeQuery('stickyRange', false);
+  q.set('limit', limit);
+  try {
+    const res = await api('sticky_sessions?' + q.toString());
+    rawStickyData = Array.isArray(res.entries) ? res.entries : [];
+    renderStickyTable();
+    if ($('stickyNote')) $('stickyNote').textContent = '取最近 ' + (res.limit || limit) + ' 个会话 · ' + rawStickyData.length + ' 个有会话键';
+  } catch (err) {
+    // 归档没开（501）和查询出错是两回事，不能都渲染成「共 0 个会话」。
+    rawStickyData = [];
+    stickyRows = [];
+    if ($('stickyBadge')) $('stickyBadge').textContent = '读取失败';
+    if ($('stickyNote')) $('stickyNote').textContent = '—';
+    setHTML(tb, '<tr><td colspan="9" style="text-align:center;padding:20px;color:var(--err);">' +
+      (err.status === 501 ? '请求归档未开启，粘性会话索引不可用' : '读取失败: ' + esc(err.message || String(err))) + '</td></tr>');
+  }
+}
+
+// openStickyTimeline 打开某个会话键的时间线（按时间正序：旧 → 新）。
+async function openStickyTimeline(key) {
+  const veil = $('stickyVeil');
+  if (!veil || !key) return;
+  const limit = ($('stickyLimit') && $('stickyLimit').value) || '100';
+  $('stickyTimelineHint').textContent = key;
+  $('stickyTimelineNote').textContent = '—';
+  $('stickyTimelineBody').innerHTML = '<div class="sticky-tl-empty">加载中…</div>';
+  veil.classList.add('on');
+  try {
+    const res = await api('sticky_timeline?key=' + encodeURIComponent(key) + '&limit=' + encodeURIComponent(limit));
+    stickyTimelineRows = Array.isArray(res.entries) ? res.entries : [];
+    renderStickyTimeline();
+  } catch (err) {
+    stickyTimelineRows = [];
+    $('stickyTimelineBody').innerHTML = '<div class="sticky-tl-empty" style="color:var(--err);">' +
+      (err.status === 501 ? '请求归档未开启，粘性会话时间线不可用' : '读取失败: ' + esc(err.message || String(err))) + '</div>';
+  }
+}
+
+// renderStickyTimeline 逐条画同一个会话的请求，消息条数 / 整段摘要 / 最后一条都与上一条比：
+// 变化处标出来（+N、变、同）——「同一个粘性会话的消息怎么变的」就在这张表里看。
+function renderStickyTimeline() {
+  const body = $('stickyTimelineBody');
+  if (!body) return;
+  const rows = stickyTimelineRows;
+  if (!rows.length) {
+    body.innerHTML = '<div class="sticky-tl-empty">这个会话键在归档里没有请求记录（可能已被归档保留期清掉）</div>';
+    if ($('stickyTimelineNote')) $('stickyTimelineNote').textContent = '0 条';
+    return;
+  }
+  let prev = null;
+  const trs = rows.map((e, i) => {
+    const resTag = e.status === 429 ? '<span class="tag-badge tag-warn">429 限流</span>'
+      : (e.status && (e.status < 200 || e.status >= 300) ? '<span class="tag-badge tag-error">' + e.status + ' 错误</span>'
+        : '<span class="tag-badge tag-success">成功</span>');
+    const model = e.model_eff && e.model_eff !== e.model ? (e.model || '-') + '→' + e.model_eff : (e.model || '-');
+    const tr = '<tr data-tl="' + i + '" title="' +
+      (e.context ? '点击展开/收起本次请求的上下文' : '本次请求没有记录上下文（在「配置 → 日志」打开「记录请求上下文」后新产生的请求才有）') + '">' +
+      '<td class="mono">' + (i + 1) + '</td>' +
+      '<td class="mono">' + esc(stickyTimeStr(e.time)) + '</td>' +
+      '<td>' + stickyTag(e.sticky_state) + (e.sticky_uid ? '<div class="sticky-sub">uid ' + esc(e.sticky_uid) + '</div>' : '') + '</td>' +
+      '<td><div class="sticky-sub">' + esc(e.account || '-') + '</div></td>' +
+      '<td><div class="sticky-sub">' + esc(model) + '</div></td>' +
+      '<td><div class="sticky-delta">' + (e.msg_count || 0) + stickyDelta(e.msg_count, prev && prev.msg_count) + '</div></td>' +
+      '<td><div class="sticky-delta">' + esc(e.msg_digest || '-') + stickyChanged(e.msg_digest, prev && prev.msg_digest) + '</div></td>' +
+      '<td><div class="sticky-sub">' + esc(e.msg_last_role || '-') + '</div>' +
+        '<div class="sticky-delta">' + esc(e.msg_last_digest || '-') + stickyChanged(e.msg_last_digest, prev && prev.msg_last_digest) + '</div>' +
+        (e.msg_last_len ? '<div class="sticky-sub">' + esc(e.msg_last_len) + ' 字节</div>' : '') + '</td>' +
+      '<td>' + resTag + '</td>' +
+    '</tr>';
+    prev = e;
+    return tr;
+  }).join('');
+  body.innerHTML = '<table class="sticky-tl"><thead><tr>' +
+    '<th>#</th><th>时间</th><th>粘性</th><th>账号</th><th>模型</th><th>消息条数</th><th>整段摘要</th><th>最后一条</th><th>结果</th>' +
+    '</tr></thead><tbody>' + trs + '</tbody></table>';
+  if ($('stickyTimelineNote')) $('stickyTimelineNote').textContent = '共 ' + rows.length + ' 条 · 按时间正序（旧 → 新）· ' +
+    stickyTimeStr(rows[0].time) + ' → ' + stickyTimeStr(rows[rows.length - 1].time);
+}
+
+// 时间线行点击：展开/收起本次请求的上下文（开了「记录请求上下文」才有正文）。
+// 不用 evCtxVeil：它与 stickyVeil 同级 z-index 且在 DOM 里更靠前，会被时间线弹窗盖住。
+if ($('stickyTimelineBody')) $('stickyTimelineBody').onclick = ev => {
+  const tr = ev.target.closest('tr[data-tl]');
+  if (!tr) return;
+  const e = stickyTimelineRows[Number(tr.dataset.tl)];
+  if (!e) return;
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains('sticky-tl-detail')) { next.remove(); return; }
+  const d = document.createElement('tr');
+  d.className = 'sticky-tl-detail';
+  d.innerHTML = '<td colspan="9">' + renderEventContext(e.context) + '</td>';
+  tr.after(d);
+};
+
+/* 事件绑定同样放在本块末尾（切片跑 node 的原因见块首注释）。 */
+if ($('btnStickyRefresh')) $('btnStickyRefresh').onclick = () => loadStickySessions();
+if ($('stickyQ')) $('stickyQ').oninput = renderStickyTable;
+if ($('stickyLimit')) $('stickyLimit').onchange = () => loadStickySessions();
+if ($('stickyRange')) trangeBind('stickyRange', () => loadStickySessions(), '0');
+if ($('btnStickyClearFilters')) $('btnStickyClearFilters').onclick = () => {
+  if ($('stickyQ')) $('stickyQ').value = '';
+  const st = trangeState('stickyRange');
+  st.preset = '0';
+  st.from = trangeMidnight();
+  st.to = new Date();
+  trangeRender('stickyRange');
+  loadStickySessions();
+};
+if ($('stickyTableBody')) $('stickyTableBody').onclick = ev => {
+  const tr = ev.target.closest('tr[data-st]');
+  if (!tr) return;
+  const s = stickyRows[Number(tr.dataset.st)];
+  if (s && s.key) openStickyTimeline(s.key);
+};
+if ($('btnStickyTimelineClose')) $('btnStickyTimelineClose').onclick = () => $('stickyVeil').classList.remove('on');
+if ($('stickyVeil')) $('stickyVeil').onclick = ev => { if (ev.target === $('stickyVeil')) $('stickyVeil').classList.remove('on'); };
+// 事件页「粘性」列里的会话键：点一下直接打开该会话的时间线。
+if ($('eventTableBody')) $('eventTableBody').addEventListener('click', ev => {
+  const j = ev.target.closest('[data-sticky-jump]');
+  if (j && j.dataset.stickyJump) openStickyTimeline(j.dataset.stickyJump);
+});

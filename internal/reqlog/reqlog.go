@@ -50,6 +50,27 @@ const (
 	OutcomeInterrupted = "interrupted"
 )
 
+// 粘性会话状态（Event.StickyState）。一次请求在粘性路由上的最终去向，
+// 面板「运行日志 → 粘性会话」按它回答「本次粘性成功了吗」。
+const (
+	// StickyHit 命中既有绑定，且本次请求就由该绑定号服务（真正的粘性成功）。
+	StickyHit = "hit"
+	// StickyNew 该会话此前没有绑定，本次首次分配（不是失败，是会话第一轮）。
+	StickyNew = "new"
+	// StickyRebind 命中过绑定，但绑定号失败/不可用，轮转到别的号成功后重绑到新号。
+	StickyRebind = "rebind"
+	// StickyDemoted 绑定号此刻不可用（冷却/占满/该模型 6004/realm 不符），降级后回落轮换。
+	StickyDemoted = "demoted"
+	// StickyUnbound 绑定结构性失效（本地日配额到线），彻底解绑后回落轮换。
+	StickyUnbound = "unbound"
+	// StickyUnavailable 粘性键有效但池里没有可用号，粘性无从生效。
+	StickyUnavailable = "unavailable"
+	// StickyNoKey 请求里提取不到任何会话键（带 user_id 的客户端 / 无消息），本就不参与粘性。
+	StickyNoKey = "nokey"
+	// StickyDisabled 粘性被关闭或本请求超长被排除（sticky_max_messages）。
+	StickyDisabled = "disabled"
+)
+
 // Config 归档参数。Enabled=false 时仍保留内存指标。
 type Config struct {
 	Dir           string
@@ -119,6 +140,53 @@ type Event struct {
 	// 由 logging.request_archive_context 决定是否填充（缺省关，空则省略）。
 	// 这是用户数据：默认不开，开了等于把提示词落到 state 目录的归档文件里。
 	Context json.RawMessage `json:"context,omitempty"`
+
+	// ── 粘性会话索引（面板「运行日志 → 粘性会话」）───────────────────────
+	// 只记标识与形状，不记消息正文：StickyKey 是会话键（客户端 conversation_id /
+	// prompt_cache_key / 网关派生键），Msg* 是消息条数与内容摘要（hash），
+	// 用来在同一个粘性会话里看「消息怎么变的」，不需要开 request_archive_context。
+
+	// StickyKey 本次请求参与粘性路由的会话键（bindKey）；空 = 本请求不参与粘性。
+	// 客户端可控的字符串，落盘前截断（见 server 侧 maxStickyKeyLen）。
+	StickyKey string `json:"sticky_key,omitempty"`
+	// StickyState 本次粘性的最终去向（见上方 Sticky* 常量）。
+	StickyState string `json:"sticky_state,omitempty"`
+	// StickyUID 粘性解析/绑定到的账号 uid 前 8 位（脱敏，与 Account 同口径）。
+	StickyUID string `json:"sticky_uid,omitempty"`
+	// MsgCount 本轮请求体的 messages 条数。
+	MsgCount int `json:"msg_count,omitempty"`
+	// MsgDigest 整段 messages 的内容摘要（sha256 前 12 hex）：同会话内值变化 = 消息变了。
+	MsgDigest string `json:"msg_digest,omitempty"`
+	// MsgLastRole / MsgLastDigest / MsgLastLen 最后一条消息的角色、内容摘要与字节数：
+	// 多轮对话里「最后一条从 user 变 assistant」这类变化靠它一眼可见。
+	MsgLastRole   string `json:"msg_last_role,omitempty"`
+	MsgLastDigest string `json:"msg_last_digest,omitempty"`
+	MsgLastLen    int    `json:"msg_last_len,omitempty"`
+}
+
+// StickySession 一条粘性会话的聚合索引（面板「粘性会话」列表的一行）。
+//
+// 由 Recorder.StickySessions 从归档聚合而来：同一个 StickyKey 的全部请求
+// 归成一行，回答「这个会话粘住了吗、粘在谁身上、消息长到多长了」。
+type StickySession struct {
+	Key        string         `json:"key"`
+	Requests   int            `json:"requests"`
+	Hits       int            `json:"hits"`
+	States     map[string]int `json:"states,omitempty"`
+	FirstTime  time.Time      `json:"first_time"`
+	LastTime   time.Time      `json:"last_time"`
+	Accounts   []string       `json:"accounts,omitempty"`
+	Models     []string       `json:"models,omitempty"`
+	FirstMsgCount int         `json:"first_msg_count"`
+	LastMsgCount  int         `json:"last_msg_count"`
+	MaxMsgCount   int         `json:"max_msg_count"`
+	// LastMsgDigest / LastMsgRole 最近一条请求的**最后一条消息**的摘要与角色
+	// （与 Event.MsgLastDigest / MsgLastRole 同源；面板「最后一条」列显示这两项）。
+	LastMsgDigest string       `json:"last_msg_digest,omitempty"`
+	LastMsgRole   string       `json:"last_msg_role,omitempty"`
+	LastState     string       `json:"last_state,omitempty"`
+	LastRequestID string       `json:"last_request_id,omitempty"`
+	LastStickyUID string       `json:"last_sticky_uid,omitempty"`
 }
 
 // Filter 用于从归档中筛选最近记录。字符串字段一律「包含」匹配（大小写不敏感），
@@ -130,6 +198,9 @@ type Filter struct {
 	Model     string
 	ClientIP  string
 	UserAgent string
+	// StickyKey 粘性会话键：**精确**等值（不是包含）——会话键是随机串/哈希，
+	// 包含匹配会把不相干的会话捞进来，而「同一个粘性会话」必须唯一确定。
+	StickyKey string
 	From      time.Time
 	To        time.Time
 }
@@ -263,6 +334,172 @@ func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
 		return nil, nil
 	}
 	return r.archive.read(limit, filter)
+}
+
+// stickyScanMax 聚合粘性会话索引时最多扫描的事件条数（归档 + 内存环）。
+// 面板每 5s 轮询一次，扫描全量 100MB 归档不可接受；1000 条足以覆盖
+// 「最近这段流量里有哪些粘性会话」，更早的会话由时间区间筛选后再查。
+const stickyScanMax = defaultReadMax
+
+// stickyMerge 归档事件 + 内存环事件（去重），按时间倒序返回。
+//
+// 为什么要合并内存环：归档写入是异步的（队列 + 每秒 flush），刚完成的请求
+// 可能还没落盘——「本次请求粘性成功了吗」恰恰要看最新那一条，只读归档会
+// 出现「刚发的请求在面板上查不到」。RequestID 相同的取归档那份（字段更全）。
+func (r *Recorder) stickyMerge(filter Filter, limit int) ([]Event, error) {
+	if r == nil {
+		return nil, nil
+	}
+	archived, err := r.ReadArchive(limit, filter)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	recent := make([]Event, 0, len(r.recent))
+	for _, e := range r.recent {
+		if filter.match(e) {
+			recent = append(recent, e)
+		}
+	}
+	r.mu.Unlock()
+	seen := make(map[string]bool, len(archived)+len(recent))
+	out := make([]Event, 0, len(archived)+len(recent))
+	for _, e := range archived {
+		if e.RequestID != "" {
+			seen[e.RequestID] = true
+		}
+		out = append(out, e)
+	}
+	for _, e := range recent {
+		if e.RequestID != "" && seen[e.RequestID] {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// StickySessions 聚合粘性会话索引（面板「运行日志 → 粘性会话」列表）。
+// 按最近活跃倒序返回；limit<=0 回落 200，最大 1000。filter 复用事件筛选口径
+// （时间区间 / 账号 / 模型等），StickyKey 给定时只返回这一个会话。
+func (r *Recorder) StickySessions(limit int, filter Filter) ([]StickySession, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > stickyScanMax {
+		limit = stickyScanMax
+	}
+	events, err := r.stickyMerge(filter, stickyScanMax)
+	if err != nil {
+		return nil, err
+	}
+	byKey := map[string]*StickySession{}
+	order := make([]string, 0, 32)
+	for _, e := range events {
+		if e.StickyKey == "" {
+			continue // 不参与粘性的请求（出图 / 无会话键）不进索引
+		}
+		s, ok := byKey[e.StickyKey]
+		if !ok {
+			// 第一条就把首/末都填上：事件是按时间倒序来的（第一条即最新一条），
+			// 只设时间不设派生字段的话，下面两个 if 都不会进（时间相等），
+			// 最新一条的消息数/摘要/粘性去向会全部留空。
+			s = &StickySession{
+				Key:           e.StickyKey,
+				FirstTime:     e.Time,
+				LastTime:      e.Time,
+				States:        map[string]int{},
+				FirstMsgCount: e.MsgCount,
+				LastMsgCount:  e.MsgCount,
+				// LastMsgDigest 是**最后一条消息**的摘要（与 LastMsgRole 配对，面板
+				// 「最后一条」列就显示这两项）；整段 messages 的摘要是 MsgDigest，
+				// 逐轮变化在时间线里看。
+				LastMsgDigest: e.MsgLastDigest,
+				LastMsgRole:   e.MsgLastRole,
+				LastState:     e.StickyState,
+				LastRequestID: e.RequestID,
+				LastStickyUID: e.StickyUID,
+			}
+			byKey[e.StickyKey] = s
+			order = append(order, e.StickyKey)
+		}
+		s.Requests++
+		if e.StickyState == StickyHit {
+			s.Hits++
+		}
+		if e.StickyState != "" {
+			s.States[e.StickyState]++
+		}
+		if e.Time.Before(s.FirstTime) {
+			s.FirstTime = e.Time
+			s.FirstMsgCount = e.MsgCount
+		}
+		if e.Time.After(s.LastTime) || s.LastTime.IsZero() {
+			s.LastTime = e.Time
+			s.LastMsgCount = e.MsgCount
+			s.LastMsgDigest = e.MsgLastDigest
+			s.LastMsgRole = e.MsgLastRole
+			s.LastState = e.StickyState
+			s.LastRequestID = e.RequestID
+			s.LastStickyUID = e.StickyUID
+		}
+		if e.MsgCount > s.MaxMsgCount {
+			s.MaxMsgCount = e.MsgCount
+		}
+		s.Accounts = appendUnique(s.Accounts, e.Account, 8)
+		s.Models = appendUnique(s.Models, e.Model, 8)
+	}
+	out := make([]StickySession, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].LastTime.After(out[j].LastTime) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// StickyTimeline 返回同一个粘性会话的全部事件，**按时间正序**（旧 → 新）。
+// 正序是「看消息怎么变的」的前提：MsgCount / MsgDigest / MsgLastRole 逐条递增，
+// 一眼能看出第几轮消息变了、最后一条从 user 变成 assistant。
+// limit<=0 回落 200，最大 1000（取最近 limit 条，仍按正序排列）。
+func (r *Recorder) StickyTimeline(key string, limit int) ([]Event, error) {
+	if r == nil || key == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > stickyScanMax {
+		limit = stickyScanMax
+	}
+	events, err := r.stickyMerge(Filter{StickyKey: key}, limit)
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Time.Before(events[j].Time) })
+	return events, nil
+}
+
+// appendUnique 追加去重（保序），最多 max 个；空值不追加。
+func appendUnique(list []string, v string, max int) []string {
+	if v == "" || len(list) >= max {
+		return list
+	}
+	for _, cur := range list {
+		if cur == v {
+			return list
+		}
+	}
+	return append(list, v)
 }
 
 // PurgeResult 清空归档的结果：解掉的字节数 + 删掉的文件数。
@@ -826,6 +1063,9 @@ func readFile(path string, filter Filter) ([]Event, int, error) {
 
 func (f Filter) match(e Event) bool {
 	if f.Outcome != "" && e.Outcome != f.Outcome {
+		return false
+	}
+	if f.StickyKey != "" && e.StickyKey != f.StickyKey {
 		return false
 	}
 	if !containsFold(e.Account, f.Account) {

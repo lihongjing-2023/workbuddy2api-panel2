@@ -1688,13 +1688,50 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" {
+	// stickyState 本次请求在粘性路由上的最终去向（reqlog.Sticky*）。初值由解析结果决定，
+	// 之后 unbindSticky / demoteSticky / 成功重绑会改写它；写进 st 供归档与面板展示
+	// 「本次请求粘性成功了吗」。纯观测，不参与任何路由决策。
+	stickyState := reqlog.StickyNoKey
+	// stickyResolvedUID 解析阶段拿到的绑定号（之后可能被 demote/unbind 清空 stickyUID，
+	// 但这个值保留，用来在成功时判断「最终服务号是不是原绑定号」→ rebind）。
+	stickyResolvedUID := ""
+	switch {
+	case h.cfg.Session == nil || !stickAllowed:
+		stickyState = reqlog.StickyDisabled
+	case bindKey == "":
+		stickyState = reqlog.StickyNoKey
+	default:
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
 		// 可用性口径判绑定，别名名不在任何账本里。
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
-			stickyUID = uid
+		uid, hit, ok := h.cfg.Session.ResolveForModelDetail(bindKey, stickyModel)
+		switch {
+		case !ok:
+			stickyState = reqlog.StickyUnavailable
+		case hit:
+			stickyUID, stickyResolvedUID = uid, uid
+			stickyState = reqlog.StickyHit
+		default:
+			stickyUID, stickyResolvedUID = uid, uid
+			stickyState = reqlog.StickyNew
+		}
+	}
+	// 粘性会话索引（面板「运行日志 → 粘性会话」）：键只记标识，截断防客户端塞超长串。
+	// 整个索引只在请求归档开启（有 trace）时才采集——没开归档时这些字段无人消费，
+	// 不为观测多解析一次大 body。
+	if requestTraceFrom(r) != nil {
+		st.stickyKey = logfmt.Truncate(bindKey, maxStickyKeyLen)
+		st.stickyUID = uidPrefix(stickyResolvedUID)
+		st.stickyState = stickyState
+		// 消息形状（条数 + 内容摘要）：同一个粘性会话里逐条比对就能看出消息怎么变的，
+		// 不需要开 request_archive_context（那份才含提示词正文）。
+		if n, digest, lastRole, lastDigest, lastLen, ok := messageShape(body); ok {
+			st.msgCount = n
+			st.msgDigest = digest
+			st.msgLastRole = lastRole
+			st.msgLastDigest = lastDigest
+			st.msgLastLen = lastLen
 		}
 	}
 
@@ -1734,12 +1771,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if stickyUID != "" {
 			h.cfg.Session.Unbind(bindKey)
 			stickyUID = ""
+			st.stickyState = reqlog.StickyUnbound
 		}
 	}
 	demoteSticky := func() {
 		if stickyUID != "" {
 			h.cfg.Session.Demote(bindKey, stickyUID)
 			stickyUID = ""
+			st.stickyState = reqlog.StickyDemoted
 		}
 	}
 	// fail 在轮转失败分支统一：释放租约 + 若失败号正是粘性号则解绑（下次请求重新分配）。
@@ -2571,6 +2610,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Bind(bindKey, acct.UID)
+			// 本次最终服务号不是解析到的绑定号 → 粘性本次没成，绑定已跟随新号。
+			// demoted / unbound 之后轮转成功也归到 rebind：终态回答的是「粘性成功了吗」。
+			if stickyResolvedUID != "" && acct.UID != stickyResolvedUID {
+				st.stickyState = reqlog.StickyRebind
+			}
 		}
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。

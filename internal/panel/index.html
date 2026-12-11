@@ -873,6 +873,33 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 .ev-ctx-msg pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; line-height: 1.55; color: var(--ink); }
 .ev-ctx-empty { padding: 10px 12px; font-size: 12px; color: var(--ink-3); }
 
+/* ── 粘性会话（列表 + 时间线）──────────────────────────────────────
+   状态徽标用既有 tag 配色：命中=成功绿，new/重绑=提示黄，降级/解绑=错误红，
+   nokey/disabled/不可用=灰（这些本来就没参与粘性，不该看着像故障）。 */
+.sticky-cell { display: flex; flex-direction: column; gap: 3px; }
+.sticky-tag { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
+.sticky-tag.ok { color: var(--ok); background: var(--ok-soft); }
+.sticky-tag.warn { color: var(--warn); background: var(--warn-soft); }
+.sticky-tag.bad { color: var(--err); background: color-mix(in srgb, var(--err) 14%, transparent); }
+.sticky-tag.mute { color: var(--ink-3); background: var(--surface-2); }
+.sticky-sub { font-size: 10.5px; color: var(--ink-3); font-family: var(--mono); }
+.sticky-jump { cursor: pointer; text-decoration: underline dotted; }
+.sticky-jump:hover { color: var(--ink-2); }
+.sticky-key { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+#stickyTableBody tr[data-st] { cursor: pointer; }
+.sticky-states { display: flex; flex-wrap: wrap; gap: 4px; }
+.sticky-delta { font-family: var(--mono); font-size: 11.5px; }
+.sticky-delta .up { color: var(--ok); font-weight: 600; }
+.sticky-delta .down { color: var(--err); font-weight: 600; }
+.sticky-delta .same { color: var(--ink-3); }
+.sticky-tl { width: 100%; border-collapse: collapse; font-size: 12px; }
+.sticky-tl th, .sticky-tl td { padding: 7px 9px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; }
+.sticky-tl th { font-size: 11px; color: var(--ink-3); font-weight: 600; white-space: nowrap; }
+.sticky-tl tr[data-tl] { cursor: pointer; }
+.sticky-tl tr.sticky-tl-detail td { background: var(--surface-2); }
+.sticky-tl .mono { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); }
+.sticky-tl-empty { padding: 16px; font-size: 12px; color: var(--ink-3); }
+
 /* >>> modelrules-css（本地功能：模型规则页样式，脚本按标记替换） */
 /* ── 模型规则：左栏规则卡、右栏账号 ──────────────────────────────────
    列表不自己在框内滚：和其它标签页一样，内容多了让整页滚（面板本来就整页滚）。 */
@@ -2329,6 +2356,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       <div class="log-tabs-bar">
         <span class="vtabs" id="logTabs" role="tablist">
           <button type="button" data-ltab="events" class="on" role="tab" aria-selected="true">请求事件</button>
+          <button type="button" data-ltab="sticky" role="tab" aria-selected="false">粘性会话</button>
           <button type="button" data-ltab="errors" role="tab" aria-selected="false">错误汇总<span class="cnt" id="errTabBadge" hidden>0</span></button>
           <button type="button" data-ltab="sys" role="tab" aria-selected="false">系统日志</button>
         </span>
@@ -2398,6 +2426,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                   <th style="min-width: 180px">模型</th>
                   <th style="min-width: 75px">推理强度</th>
                   <th style="min-width: 75px">结果</th>
+                  <th style="min-width: 110px">粘性</th>
                   <th style="min-width: 90px">请求</th>
                   <th style="min-width: 100px">延时</th>
                   <th style="min-width: 85px">生成速度</th>
@@ -2409,7 +2438,58 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 </tr>
               </thead>
               <tbody id="eventTableBody">
-                <tr><td colspan="13" style="text-align: center; padding: 30px; color: var(--ink-3);">加载中...</td></tr>
+                <tr><td colspan="14" style="text-align: center; padding: 30px; color: var(--ink-3);">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 粘性会话索引：按会话键聚合，回答「这次粘性成功了吗 / 同一个会话消息怎么变的」。
+           列表一行一个会话；点行打开时间线（正序），逐条看消息条数与摘要变化。 -->
+      <div id="logPaneSticky" hidden>
+        <div class="box">
+          <header>
+            <h3>粘性会话 <span class="events-badge" id="stickyBadge">共 0 个会话</span></h3>
+            <div class="subtext">按会话键聚合最近请求；「命中」= 本次由已绑定账号服务（粘性成功）。点任意行看该会话的消息变化时间线。</div>
+            <span class="grow"></span>
+            <span class="note" id="stickyNote">—</span>
+            <button class="xs primary" id="btnStickyRefresh" type="button">刷新</button>
+          </header>
+
+          <div class="events-filter-bar">
+            <input id="stickyQ" class="xs ev-search" type="search" placeholder="搜索会话键 / 账号 / 模型" aria-label="搜索粘性会话">
+            <span class="trange" id="stickyRange"></span>
+            <button class="xs ghost" id="btnStickyClearFilters" type="button">清除筛选</button>
+            <span class="grow"></span>
+            <div class="events-filter-group">
+              <label for="stickyLimit">展示</label>
+              <select id="stickyLimit">
+                <option value="50">最近 50 个</option>
+                <option value="100" selected>最近 100 个</option>
+                <option value="300">最近 300 个</option>
+                <option value="1000">最近 1000 个</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="event-tbl-wrap">
+            <table class="event-table sticky-table">
+              <thead>
+                <tr>
+                  <th style="min-width: 200px">会话键</th>
+                  <th style="min-width: 70px">请求数</th>
+                  <th style="min-width: 90px">命中</th>
+                  <th style="min-width: 150px">状态分布</th>
+                  <th style="min-width: 110px">消息条数</th>
+                  <th style="min-width: 110px">最后一条</th>
+                  <th style="min-width: 150px">账号</th>
+                  <th style="min-width: 130px">模型</th>
+                  <th style="min-width: 150px">最近活跃</th>
+                </tr>
+              </thead>
+              <tbody id="stickyTableBody">
+                <tr><td colspan="9" style="text-align: center; padding: 30px; color: var(--ink-3);">加载中...</td></tr>
               </tbody>
             </table>
           </div>
@@ -2618,6 +2698,23 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
     <footer>
       <span class="grow"></span>
       <button id="btnEvCtxClose">关闭</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 粘性会话时间线：从「粘性会话」列表点行打开。按时间正序（旧 → 新）逐条列出
+     该会话的请求，看消息条数 / 整段摘要 / 最后一条角色怎么变。 -->
+<div class="veil" id="stickyVeil">
+  <div class="dlg" style="width:1040px">
+    <header>
+      <h3>粘性会话时间线</h3>
+      <div class="hint" id="stickyTimelineHint"></div>
+    </header>
+    <div class="body" id="stickyTimelineBody"></div>
+    <footer>
+      <span class="note" id="stickyTimelineNote">—</span>
+      <span class="grow"></span>
+      <button id="btnStickyTimelineClose">关闭</button>
     </footer>
   </div>
 </div>

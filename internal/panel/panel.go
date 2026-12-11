@@ -302,6 +302,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/error_summary", p.errorSummary)
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.requestMetrics)
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.requestLogs)
+	// 粘性会话索引（聚合）与单会话时间线（正序，看消息变化）。
+	p.mux.HandleFunc("GET /panel/api/sticky_sessions", p.stickySessions)
+	p.mux.HandleFunc("GET /panel/api/sticky_timeline", p.stickyTimeline)
 	// 清空请求事件归档（issue #160）：日志留存归运营自己管，别只能等定期 prune。
 	p.mux.HandleFunc("POST /panel/api/request_logs/clear", p.requestLogsClear)
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.creditHistory)
@@ -652,9 +655,9 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 // requestLogs 从 JSONL 归档读取最近请求；limit 默认 200、最大 1000。
-// 支持按 outcome/account/model/client_ip/user_agent 过滤（字符串字段为包含匹配）
-// 与 from/to 时间区间（闭区间，unix 秒或 RFC3339）——面板「运行日志」的筛选框、
-// 来源查询与「今天 / 自定义区间」都走这里。
+// 支持按 outcome/account/model/client_ip/user_agent/sticky_key 过滤（字符串字段为包含匹配，
+// sticky_key 为精确等值）与 from/to 时间区间（闭区间，unix 秒或 RFC3339）——
+// 面板「运行日志」的筛选框、来源查询与「今天 / 自定义区间」都走这里。
 func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.RequestLog == nil {
 		writeErr(w, http.StatusNotImplemented, "request logger not available")
@@ -676,6 +679,7 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 		Model:     q.Get("model"),
 		ClientIP:  q.Get("client_ip"),
 		UserAgent: q.Get("user_agent"),
+		StickyKey: q.Get("sticky_key"),
 		From:      parseTimeParam(q.Get("from")),
 		To:        parseTimeParam(q.Get("to")),
 	})
@@ -689,6 +693,74 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 		rows = []reqlog.Event{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "limit": limit})
+}
+
+// stickySessions 粘性会话索引：按会话键聚合最近请求（面板「运行日志 → 粘性会话」）。
+// limit 默认 200、最大 1000；支持 from/to 时间区间与 account/model 过滤（同 requestLogs 口径）。
+// 回答「哪些会话在跑、粘住了没有、消息长到多长」。
+func (p *Panel) stickySessions(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	q := r.URL.Query()
+	rows, err := p.cfg.RequestLog.StickySessions(limit, reqlog.Filter{
+		Account:   q.Get("account"),
+		Model:     q.Get("model"),
+		StickyKey: q.Get("sticky_key"),
+		From:      parseTimeParam(q.Get("from")),
+		To:        parseTimeParam(q.Get("to")),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []reqlog.StickySession{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "limit": limit})
+}
+
+// stickyTimeline 同一个粘性会话的请求时间线，**按时间正序**（旧 → 新），
+// 用来逐条看消息怎么变的（条数 / 整段摘要 / 最后一条角色与摘要）。
+// key 必填；limit 默认 200、最大 1000。
+func (p *Panel) stickyTimeline(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		writeErr(w, http.StatusBadRequest, "key is required")
+		return
+	}
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	rows, err := p.cfg.RequestLog.StickyTimeline(key, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []reqlog.Event{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "key": key, "limit": limit})
 }
 
 // requestLogsClear 清空归档目录里的请求事件文件（面板「清空归档」）。
