@@ -187,6 +187,12 @@ func (c *Client) planSplitWarm(prepared []byte, realm, uid string) *splitWarmPla
 		model:      bare,
 		realm:      realmKey(realm),
 	}
+	if prefix.cacheKey == "" {
+		// 出站没有 prompt_cache_key：上游不启用前缀缓存（同 cache_warmup 的判据），
+		// 预热串发出去也不会落盘。
+		c.warnMissingCacheKey(realm, bare)
+		return nil
+	}
 	return c.noteSplitWarm(uid, prefix, *p)
 }
 

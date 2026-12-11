@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
@@ -40,7 +41,7 @@ func TestCacheWarmupPolicyNormalized(t *testing.T) {
 func TestApplyCacheWarmAnchor(t *testing.T) {
 	c := &Client{}
 	// 策略未启用：原样返回（连解析都不做），且不产出预热计划。
-	raw := []byte(`{"model":"hy4flash-free","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
+	raw := []byte(`{"model":"hy4flash-free","prompt_cache_key":"k1","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
 	if got, plan := c.applyCacheWarmAnchor(raw, "cn", "u1"); string(got) != string(raw) || plan != nil {
 		t.Fatalf("未启用策略时必须零改动：%s plan=%v", got, plan)
 	}
@@ -88,7 +89,7 @@ func TestApplyCacheWarmAnchor(t *testing.T) {
 		t.Fatalf("清单外模型必须零改动：%s", got)
 	}
 	// 只有 system 的请求（无后续消息）：锚点追加在末尾，不得越界。
-	sysOnly := []byte(`{"model":"hy4flash-free","messages":[{"role":"system","content":"SYS"}]}`)
+	sysOnly := []byte(`{"model":"hy4flash-free","prompt_cache_key":"k1","messages":[{"role":"system","content":"SYS"}]}`)
 	outSys, _ := c.applyCacheWarmAnchor(sysOnly, "cn", "u1")
 	var objSys map[string]any
 	if err := json.Unmarshal(outSys, &objSys); err != nil {
@@ -99,10 +100,102 @@ func TestApplyCacheWarmAnchor(t *testing.T) {
 		t.Fatalf("纯 system 请求应追加一条锚点：%s", outSys)
 	}
 	// system 块后紧跟 tool 结果：不插锚点（会打断 tool 配对，上游 400）。
-	toolFirst := []byte(`{"model":"hy4flash-free","messages":[{"role":"system","content":"SYS"},{"role":"tool","tool_call_id":"c1","content":"r"}]}`)
+	toolFirst := []byte(`{"model":"hy4flash-free","prompt_cache_key":"k1","messages":[{"role":"system","content":"SYS"},{"role":"tool","tool_call_id":"c1","content":"r"}]}`)
 	if got, _ := c.applyCacheWarmAnchor(toolFirst, "cn", "u1"); string(got) != string(toolFirst) {
 		t.Fatalf("system 后紧跟 tool 结果时必须零改动：%s", got)
 	}
+	// 出站没有 prompt_cache_key：上游不启用前缀缓存（实测同一 body 连发两次都 0 命中），
+	// 插锚点与预热都是白烧——必须原样返回、不计数。
+	noKey := []byte(`{"model":"hy4flash-free","messages":[{"role":"system","content":"SYS-NOKEY"},{"role":"user","content":"hi"}]}`)
+	c.cacheWarmMu.Lock()
+	before := len(c.cacheWarmHot)
+	c.cacheWarmMu.Unlock()
+	if got, plan := c.applyCacheWarmAnchor(noKey, "cn", "u1"); plan != nil || string(got) != string(noKey) {
+		t.Fatalf("缺 prompt_cache_key 时必须零改动且不产出预热计划：%s plan=%v", got, plan)
+	}
+	c.cacheWarmMu.Lock()
+	after := len(c.cacheWarmHot)
+	c.cacheWarmMu.Unlock()
+	if after != before {
+		t.Fatalf("缺 key 的请求不应登记热度：before=%d after=%d", before, after)
+	}
+}
+
+// TestPrepareBodyInjectsCacheKeyWithoutConversation 钉住注入契约：客户端不带任何
+// 会话标识时，prepareBody 也必须注入 prompt_cache_key。
+//
+// 这是「缓存一直 0%、预热每轮未命中」的第一现场：上游只在请求带该字段时才启用
+// 前缀缓存。实测（2026-12-12）同一 body 连发两次都不命中，补上该字段后第一条就命中。
+func TestPrepareBodyInjectsCacheKeyWithoutConversation(t *testing.T) {
+	c := &Client{}
+	body := []byte(`{"model":"hy4flash-free","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
+	out, _, _ := c.prepareBody(body, "cn", "uid-1", "", "", "")
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	got, _ := obj["prompt_cache_key"].(string)
+	if got == "" {
+		t.Fatalf("无会话源（无 conversation_id / 无入参）时也必须注入 prompt_cache_key：%s", out)
+	}
+	if want := buildCacheKey("uid-1", ""); got != want {
+		t.Fatalf("注入值应为 buildCacheKey(uid, \"\")：got=%q want=%q", got, want)
+	}
+	// 同账号同入参再跑一次：必须逐字相同（槽稳定，预热才有意义）。
+	out2, _, _ := c.prepareBody(body, "cn", "uid-1", "", "", "")
+	var obj2 map[string]any
+	_ = json.Unmarshal(out2, &obj2)
+	if k2, _ := obj2["prompt_cache_key"].(string); k2 != got {
+		t.Fatalf("同一账号同一入参两次注入必须相同：%q vs %q", got, k2)
+	}
+}
+
+// TestCacheWarmupBackoffAfterFailure 预热未确认命中后退避：不再每个请求都白烧 2 次预热。
+func TestCacheWarmupBackoffAfterFailure(t *testing.T) {
+	c := &Client{}
+	c.SetCacheWarmupPolicy(&CacheWarmupPolicy{Enabled: true, Models: []string{"cn:hy4flash-free"}, Threshold: 1})
+	raw := []byte(`{"model":"cn:hy4flash-free","prompt_cache_key":"k1","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
+
+	plan := c.noteCacheWarmPreparedForTest(raw, "u1")
+	if plan == nil {
+		t.Fatal("阈值 1 时首次应产出预热计划")
+	}
+	c.finishCacheWarm(plan.acctKey)
+	c.markCacheWarmFailed(plan.acctKey)
+
+	// 退避期内：即使前缀仍热、账号未预热，也不再产出计划。
+	if again := c.noteCacheWarmPreparedForTest(raw, "u1"); again != nil {
+		t.Fatal("退避期内不得再产出预热计划")
+	}
+	c.cacheWarmMu.Lock()
+	acct := c.cacheWarmAcct[plan.acctKey]
+	fails, until := acct.fails, acct.failUntil
+	c.cacheWarmMu.Unlock()
+	if fails != 1 || until.IsZero() {
+		t.Fatalf("应记录一次失败并设置退避：fails=%d until=%v", fails, until)
+	}
+
+	// 退避到期：恢复尝试；成功后清零。
+	c.cacheWarmMu.Lock()
+	acct.failUntil = time.Now().Add(-time.Second)
+	c.cacheWarmMu.Unlock()
+	if again := c.noteCacheWarmPreparedForTest(raw, "u1"); again == nil {
+		t.Fatal("退避到期后应恢复预热")
+	}
+	c.finishCacheWarm(plan.acctKey)
+	c.markCacheWarmed(plan.acctKey)
+	c.cacheWarmMu.Lock()
+	fails, until = acct.fails, acct.failUntil
+	c.cacheWarmMu.Unlock()
+	if fails != 0 || !until.IsZero() {
+		t.Fatalf("成功后应清零退避：fails=%d until=%v", fails, until)
+	}
+}
+
+// noteCacheWarmPreparedForTest 走一次真实的 applyCacheWarmAnchor，取出预热计划。
+func (c *Client) noteCacheWarmPreparedForTest(raw []byte, uid string) *cacheWarmPlan {
+	_, plan := c.applyCacheWarmAnchor(raw, "cn", uid)
+	return plan
 }
 
 // TestCacheWarmupHotSharedAcrossAccounts 热度跨账号共享：A 号预热过之后，B 号
@@ -110,7 +203,7 @@ func TestApplyCacheWarmAnchor(t *testing.T) {
 func TestCacheWarmupHotSharedAcrossAccounts(t *testing.T) {
 	c := &Client{}
 	c.SetCacheWarmupPolicy(&CacheWarmupPolicy{Enabled: true, Models: []string{"cn:hy4flash-free"}, Threshold: 2})
-	raw := []byte(`{"model":"cn:hy4flash-free","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
+	raw := []byte(`{"model":"cn:hy4flash-free","prompt_cache_key":"k1","messages":[{"role":"system","content":"SYS"},{"role":"user","content":"hi"}]}`)
 
 	if _, plan := c.applyCacheWarmAnchor(raw, "cn", "uA"); plan != nil {
 		t.Fatal("第 1 次出现（未达阈值）不应预热")
@@ -139,7 +232,7 @@ func TestCacheWarmupHotSharedAcrossAccounts(t *testing.T) {
 	c.finishCacheWarm(planB.acctKey)
 
 	// system 内容变化 → 新哈希 → 计数归零，B 也不再立刻预热。
-	changed := []byte(`{"model":"cn:hy4flash-free","messages":[{"role":"system","content":"SYS2"},{"role":"user","content":"hi"}]}`)
+	changed := []byte(`{"model":"cn:hy4flash-free","prompt_cache_key":"k1","messages":[{"role":"system","content":"SYS2"},{"role":"user","content":"hi"}]}`)
 	if _, plan := c.applyCacheWarmAnchor(changed, "cn", "uB"); plan != nil {
 		t.Fatal("system 变化后计数应归零，不应立刻预热")
 	}

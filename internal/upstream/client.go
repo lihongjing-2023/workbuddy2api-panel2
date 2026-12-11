@@ -1053,6 +1053,7 @@ type Client struct {
 	cacheWarmHot     map[string]*cacheWarmHot  // 跨账号热度（域|模型|system 哈希）
 	cacheWarmAcct    map[string]*cacheWarmAcct // 账号级预热状态
 	cacheWarmLast    map[string]string         // (账号|域|模型) → 最近一次账号键
+	cacheWarmNoKey   map[string]time.Time      // 「出站缺 prompt_cache_key」告警限频（域|模型 → 上次打印）
 	cacheWarmRunning atomic.Int32
 
 	// splitWarmPolicy 拆分前缀预热策略（config system_split.warmup_*，见 split_warmup.go）：

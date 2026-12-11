@@ -65,6 +65,15 @@ const (
 	cacheWarmBodyLimit = 4 << 20
 )
 
+// cacheWarmFailBackoff 预热连续失败后的退避序列（第 N 次失败取第 N 项，封顶最后一项）。
+// 只在「确认没命中」时推进；成功即清零。见 cacheWarmAcct.fails。
+var cacheWarmFailBackoff = []time.Duration{
+	time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute,
+}
+
+// cacheWarmNoKeyLogEvery 「出站缺 prompt_cache_key」告警的限频周期（每个 域|模型 一条）。
+const cacheWarmNoKeyLogEvery = 10 * time.Minute
+
 // CacheWarmupPolicy 缓存预热策略（config cache_warmup 节的运行时形态）。
 //
 // 字段带 json tag：面板保存后按 config 原样落盘/回显，热更新走同一个结构。
@@ -139,6 +148,15 @@ type cacheWarmHot struct {
 type cacheWarmAcct struct {
 	prewarmed bool
 	warming   bool
+	// fails / failUntil 预热连续失败后的退避状态。
+	//
+	// 为什么需要：出站 body 一旦没有 prompt_cache_key（客户端不发会话标识、且部署的
+	// 二进制不注入），上游既不读也不写前缀缓存（实测：同一 body 连发两次都不命中，
+	// 补上该字段后第一条就命中）。此时预热必然「第 2 次仍未命中」，而旧逻辑只清
+	// warming、不记失败，于是**每个请求都白烧 2 次预热调用**，日志里刷满
+	// 「第 2 次预热未命中 → 兜底预热」的循环。这里按 1m/5m/15m/30m 退避，止住风暴。
+	fails     int
+	failUntil time.Time
 }
 
 // cacheWarmPlan 「本次出站前需要先预热」的执行计划（非 nil 时由 ChatStreamContext 同步执行）。
@@ -210,6 +228,14 @@ func (c *Client) applyCacheWarmAnchor(prepared []byte, realm, uid string) ([]byt
 		// 没有可预热的前缀：不插锚点、不计数。
 		return prepared, nil
 	}
+	// 出站没有 prompt_cache_key 时不预热：上游只在请求带该字段时才启用前缀缓存
+	// （实测：同一 body 连发两次都命中 0；补上该字段后第一条就命中 320）。
+	// 此时插锚点、记热度、发预热串都不会有任何效果，只会白烧调用并刷日志。
+	cacheKey := strField(obj, "prompt_cache_key")
+	if cacheKey == "" {
+		c.warnMissingCacheKey(realm, bare)
+		return prepared, nil
+	}
 	systemMsgs := make([]any, 0, sysEnd)
 	systemMsgs = append(systemMsgs, msgs[:sysEnd]...)
 	// 只有 system 的请求（sysEnd == len(msgs)）没有后续消息，下标要先判越界。
@@ -239,7 +265,7 @@ func (c *Client) applyCacheWarmAnchor(prepared []byte, realm, uid string) ([]byt
 	prefix := cacheWarmPrefix{
 		systemMsgs: systemMsgs,
 		anchorMsg:  anchor,
-		cacheKey:   strField(obj, "prompt_cache_key"),
+		cacheKey:   cacheKey,
 		model:      bare,
 		realm:      realmKey(realm),
 	}
@@ -343,7 +369,7 @@ func (c *Client) noteCacheWarmPrepared(uid string, prefix cacheWarmPrefix, p *Ca
 	}
 	c.cacheWarmLast[cacheWarmLastKey(uid, prefix.realm, prefix.model)] = acctKey
 
-	if hot.count < p.Threshold || acct.prewarmed || acct.warming {
+	if hot.count < p.Threshold || acct.prewarmed || acct.warming || now.Before(acct.failUntil) {
 		return nil
 	}
 	if c.cacheWarmRunning.Load() >= cacheWarmMaxRunning {
@@ -387,6 +413,8 @@ func (c *Client) prewarmBeforeSend(ctx context.Context, a *auth.Auth, meta ChatM
 	defer cancel()
 	if c.runCacheWarmup(wctx, a, meta, plan.prefix, plan.policy) {
 		c.markCacheWarmed(plan.acctKey)
+	} else {
+		c.markCacheWarmFailed(plan.acctKey)
 	}
 }
 
@@ -404,8 +432,59 @@ func (c *Client) markCacheWarmed(acctKey string) {
 	c.cacheWarmMu.Lock()
 	if cur := c.cacheWarmAcct[acctKey]; cur != nil {
 		cur.prewarmed = true
+		// 成功即清零退避：下一轮若再失败，从最短间隔重来。
+		cur.fails = 0
+		cur.failUntil = time.Time{}
 	}
 	c.cacheWarmMu.Unlock()
+}
+
+// markCacheWarmFailed 记一次「预热没有确认命中」，按序列退避。
+//
+// 触发场景几乎总是同一个：出站 body 没有 prompt_cache_key（上游不启用前缀缓存），
+// 或者上游这条链路不支持前缀缓存。退避只为止血——不让每个请求都白烧 2 次预热调用、
+// 把日志刷成循环；根因靠 warnMissingCacheKey 那条 WARN 定位。
+func (c *Client) markCacheWarmFailed(acctKey string) {
+	now := time.Now()
+	c.cacheWarmMu.Lock()
+	cur := c.cacheWarmAcct[acctKey]
+	if cur == nil {
+		c.cacheWarmMu.Unlock()
+		return
+	}
+	cur.fails++
+	backoff := cacheWarmFailBackoff[len(cacheWarmFailBackoff)-1]
+	if cur.fails <= len(cacheWarmFailBackoff) {
+		backoff = cacheWarmFailBackoff[cur.fails-1]
+	}
+	cur.failUntil = now.Add(backoff)
+	fails := cur.fails
+	c.cacheWarmMu.Unlock()
+	log.Printf("WARN: [warmup] 预热未确认命中（连续第 %d 次），%s 内不再尝试（查出站是否带 prompt_cache_key）",
+		fails, backoff)
+}
+
+// warnMissingCacheKey 出站 body 没有 prompt_cache_key 时的限频告警（每个 域|模型 一条/10m）。
+//
+// 为什么值得单独立一条日志：上游只在请求带该字段时才启用前缀缓存，缺了它表现是
+// 「真实请求 cache=0%、预热每轮『第 2 次未命中 has=false』、兜底预热无限重试」。
+// 之前这个形态在日志里没有任何指向，只能靠猜。
+func (c *Client) warnMissingCacheKey(realm, model string) {
+	key := realmKey(realm) + "|" + strings.ToLower(strings.TrimSpace(model))
+	now := time.Now()
+	c.cacheWarmMu.Lock()
+	if c.cacheWarmNoKey == nil {
+		c.cacheWarmNoKey = map[string]time.Time{}
+	}
+	last, seen := c.cacheWarmNoKey[key]
+	if seen && now.Sub(last) < cacheWarmNoKeyLogEvery {
+		c.cacheWarmMu.Unlock()
+		return
+	}
+	c.cacheWarmNoKey[key] = now
+	c.cacheWarmMu.Unlock()
+	log.Printf("WARN: [warmup] 出站 body 没有 prompt_cache_key（model=%s realm=%s）：上游不会启用前缀缓存，已跳过锚点与预热。请确认客户端是否带 conversation_id、或部署的构建是否注入该字段",
+		model, realmKey(realm))
 }
 
 // runCacheWarmup 连发 2 次预热：第 1 次落盘，第 2 次确认命中（hit>0 才算成功）。
@@ -481,10 +560,12 @@ func (c *Client) NoteCacheWarmupOutcome(a *auth.Auth, realm, model string, meta 
 	}
 	if hitTokens > 0 {
 		acct.prewarmed = true
+		acct.fails, acct.failUntil = 0, time.Time{}
 		c.cacheWarmMu.Unlock()
 		return
 	}
-	if acct.prewarmed || acct.warming || c.cacheWarmRunning.Load() >= cacheWarmMaxRunning {
+	if acct.prewarmed || acct.warming || time.Now().Before(acct.failUntil) ||
+		c.cacheWarmRunning.Load() >= cacheWarmMaxRunning {
 		c.cacheWarmMu.Unlock()
 		return
 	}
@@ -507,6 +588,8 @@ func (c *Client) NoteCacheWarmupOutcome(a *auth.Auth, realm, model string, meta 
 		defer cancel()
 		if c.runCacheWarmup(ctx, a, meta, prefix, p) {
 			c.markCacheWarmed(acctKey)
+		} else {
+			c.markCacheWarmFailed(acctKey)
 		}
 	}()
 }
