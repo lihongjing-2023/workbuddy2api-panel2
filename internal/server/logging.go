@@ -555,9 +555,17 @@ func (t *requestTrace) captureClientInfo(r *http.Request) {
 	t.userAgent = logfmt.Truncate(r.UserAgent(), maxUserAgentLen)
 }
 
-// contextMaxBytes 单个事件的上下文上限。内存只留 100 条事件，16KB × 100 = 1.6MB
+// contextMaxBytes 单个事件的上下文上限。内存只留 100 条事件，256KB × 100 = 25.6MB
 // 封顶；归档里也是同一份（超长上下文按「丢最旧的轮次」收敛，不截成半个 JSON）。
-const contextMaxBytes = 16 << 10
+//
+// 取值从 16KB 抬到 256KB（2026-12-11 缓存命中排查）：16KB 下客户端注入的
+// ~13000 token 固定 system 头（约 50~60KB）必然超预算，被「丢最旧一轮」整条丢掉，
+// 且丢弃不留任何痕迹——面板日志里既看不到这个头，也没有它的哈希或长度，
+// 缓存命中量因此完全无法从日志解释。256KB 能容下该头加一段正常多轮对话。
+//
+// 放宽的代价：内存上限由 1.6MB 升到 25.6MB。归档侧单行读取上限是 16MB
+// （reqlog.eventLineMaxBytes），256KB 的事件行远在其下，不会被整行丢弃。
+const contextMaxBytes = 256 << 10
 
 // maxStickyKeyLen 归档保留的粘性会话键字节上限。会话键是客户端可控字符串
 // （conversation_id / prompt_cache_key），不截断就能用一条请求把归档行撑大；

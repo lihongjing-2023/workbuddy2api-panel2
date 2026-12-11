@@ -37,7 +37,10 @@ func TestArchiveContextExtractsOnlyConversation(t *testing.T) {
 
 // 超预算时丢最旧的轮次，最近的对话必须留着，且输出仍是合法 JSON。
 func TestArchiveContextDropsOldestWhenTooLarge(t *testing.T) {
-	big := strings.Repeat("x", 4096)
+	// 单条按预算等比放大（20 条整体必须超预算）：写死字节数的话，contextMaxBytes
+	// 一调大这条钉就失效——预算从 16KB 抬到 256KB 时，20×4096≈82KB 不再超限，
+	// 收敛分支不触发，n 会等于 20。
+	big := strings.Repeat("x", contextMaxBytes/8)
 	var msgs []string
 	for i := 0; i < 20; i++ {
 		msgs = append(msgs, `{"role":"user","content":"`+big+`"}`)
