@@ -6146,6 +6146,7 @@ function renderEventTable() {
 // stickyStateMeta 粘性状态 → [配色, 文案, 说明]。未知状态原样显示（不臆测）。
 const stickyStateMeta = {
   hit: ['ok', '命中', '本次由已绑定的账号服务：粘性成功'],
+  fanout: ['warn', '并发', '会话处于多号并发（session_sticky.fanout），本次由绑定号以外的号服务；这是主动摊流量，不是绑定号坏了'],
   new: ['warn', '新会话', '该会话此前没有绑定，本次首次分配'],
   rebind: ['warn', '重绑', '原绑定号失败或不可用，轮转到别的号成功并重绑'],
   demoted: ['bad', '降级', '绑定号此刻不可用（冷却/占满/该模型限额/域不符），降级后回落轮换'],

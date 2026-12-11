@@ -56,6 +56,10 @@ const (
 const (
 	// StickyHit 命中既有绑定，且本次请求就由该绑定号服务（真正的粘性成功）。
 	StickyHit = "hit"
+	// StickyFanout 会话处于多号并发（session_sticky.fanout）状态，本次请求被摊到了
+	// 绑定号以外的号上。它和 demoted/rebind 一样表现为「同一会话出现多个账号」，
+	// 但这是主动摊流量，不是绑定号出了问题——排查「关了并发还多号」时靠它区分。
+	StickyFanout = "fanout"
 	// StickyNew 该会话此前没有绑定，本次首次分配（不是失败，是会话第一轮）。
 	StickyNew = "new"
 	// StickyRebind 命中过绑定，但绑定号失败/不可用，轮转到别的号成功后重绑到新号。
@@ -196,24 +200,24 @@ type Event struct {
 // 由 Recorder.StickySessions 从归档聚合而来：同一个 StickyKey 的全部请求
 // 归成一行，回答「这个会话粘住了吗、粘在谁身上、消息长到多长了」。
 type StickySession struct {
-	Key        string         `json:"key"`
-	Requests   int            `json:"requests"`
-	Hits       int            `json:"hits"`
-	States     map[string]int `json:"states,omitempty"`
-	FirstTime  time.Time      `json:"first_time"`
-	LastTime   time.Time      `json:"last_time"`
-	Accounts   []string       `json:"accounts,omitempty"`
-	Models     []string       `json:"models,omitempty"`
-	FirstMsgCount int         `json:"first_msg_count"`
-	LastMsgCount  int         `json:"last_msg_count"`
-	MaxMsgCount   int         `json:"max_msg_count"`
+	Key           string         `json:"key"`
+	Requests      int            `json:"requests"`
+	Hits          int            `json:"hits"`
+	States        map[string]int `json:"states,omitempty"`
+	FirstTime     time.Time      `json:"first_time"`
+	LastTime      time.Time      `json:"last_time"`
+	Accounts      []string       `json:"accounts,omitempty"`
+	Models        []string       `json:"models,omitempty"`
+	FirstMsgCount int            `json:"first_msg_count"`
+	LastMsgCount  int            `json:"last_msg_count"`
+	MaxMsgCount   int            `json:"max_msg_count"`
 	// LastMsgDigest / LastMsgRole 最近一条请求的**最后一条消息**的摘要与角色
 	// （与 Event.MsgLastDigest / MsgLastRole 同源；面板「最后一条」列显示这两项）。
-	LastMsgDigest string       `json:"last_msg_digest,omitempty"`
-	LastMsgRole   string       `json:"last_msg_role,omitempty"`
-	LastState     string       `json:"last_state,omitempty"`
-	LastRequestID string       `json:"last_request_id,omitempty"`
-	LastStickyUID string       `json:"last_sticky_uid,omitempty"`
+	LastMsgDigest string `json:"last_msg_digest,omitempty"`
+	LastMsgRole   string `json:"last_msg_role,omitempty"`
+	LastState     string `json:"last_state,omitempty"`
+	LastRequestID string `json:"last_request_id,omitempty"`
+	LastStickyUID string `json:"last_sticky_uid,omitempty"`
 }
 
 // Filter 用于从归档中筛选最近记录。字符串字段一律「包含」匹配（大小写不敏感），
@@ -493,7 +497,9 @@ func (r *Recorder) StickySessions(limit int, filter Filter) ([]StickySession, er
 			order = append(order, e.StickyKey)
 		}
 		s.Requests++
-		if e.StickyState == StickyHit {
+		// fanout 也算「粘性成功」：请求仍落在该会话自己的账号集合里（主动摊流量），
+		// 与命中率想表达的「没有因为会话漂移而换号」一致。
+		if e.StickyState == StickyHit || e.StickyState == StickyFanout {
 			s.Hits++
 		}
 		if e.StickyState != "" {

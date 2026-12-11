@@ -208,6 +208,30 @@ func TestFanoutGateOnlyCountsAllowedRequests(t *testing.T) {
 	}
 }
 
+// TestFanoutWideFlag wide 标记只在「真的摊到别的号」时为 true：面板靠它把多号并发
+// 与降级/重绑区分开（两者都表现为同一会话出现多个账号）。
+func TestFanoutWideFlag(t *testing.T) {
+	env := &fanEnv{uids: []string{"a1", "a2"}, util: map[string]float64{"a1": 0.9, "a2": 0}}
+	r := newFanRouter(env, fanDefaults())
+	r.Bind("conv", "a1")
+
+	for i := 0; i < 49; i++ {
+		uid, _, ok, wide := r.ResolveForModelWide("conv", "", true)
+		if !ok || uid != "a1" || wide {
+			t.Fatalf("第 %d 次（未达阈值）应为 a1 且 wide=false, got %q ok=%v wide=%v", i+1, uid, ok, wide)
+		}
+	}
+	uid, _, ok, wide := r.ResolveForModelWide("conv", "", true)
+	if !ok || uid != "a2" || !wide {
+		t.Fatalf("达到阈值后应摊到 a2 且 wide=true, got %q ok=%v wide=%v", uid, ok, wide)
+	}
+
+	// 门控关闭：即使宽度已开也不摊，wide 必须为 false。
+	if u, _, _, w := r.ResolveForModelWide("conv", "", false); w || u != "a1" {
+		t.Fatalf("门控关闭时应为单号 a1 且 wide=false, got %q wide=%v", u, w)
+	}
+}
+
 // TestSetFanoutHotApply 面板保存即热生效：打开/关闭/改阈值都不需要重建 Router，
 // 且旧的窗口计数会被清空（新阈值下旧计数没有可比性）。
 func TestSetFanoutHotApply(t *testing.T) {

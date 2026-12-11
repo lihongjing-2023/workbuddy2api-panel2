@@ -1775,10 +1775,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			p := h.cfg.Upstream.SplitWarmupPolicy()
 			fanoutAllowed = p != nil && p.AppliesTo(realm, bareModel)
 		}
-		uid, hit, ok := h.cfg.Session.ResolveForModelGate(bindKey, stickyModel, fanoutAllowed)
+		uid, hit, ok, fanout := h.cfg.Session.ResolveForModelWide(bindKey, stickyModel, fanoutAllowed)
 		switch {
 		case !ok:
 			stickyState = reqlog.StickyUnavailable
+		case fanout:
+			// 多号并发（本会话宽度已打开，且这次服务号不是 MRU 首位）。必须排在
+			// hit 之前：这类请求多数 hit=false（账号此前没服务过本会话），但真正
+			// 值得记录的是「它被摊到了别的号」，而不是「新分配」。
+			stickyUID, stickyResolvedUID = uid, uid
+			stickyState = reqlog.StickyFanout
 		case hit:
 			stickyUID, stickyResolvedUID = uid, uid
 			stickyState = reqlog.StickyHit

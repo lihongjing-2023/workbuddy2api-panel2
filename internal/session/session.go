@@ -195,6 +195,10 @@ func (r *Router) SetFanout(c FanoutConfig) {
 	r.cfg.Fanout = c
 	r.fan = map[string]*fanState{}
 	r.mu.Unlock()
+	// 每次热改都打一行：排查「面板关了并发怎么还多号」时，先确认运行中的进程到底
+	// 拿到了什么配置（面板保存走热更新，手改 config.json 则必须重启）。
+	log.Printf("[session] 并发扩散已热更新：enabled=%v window=%s threshold=%d max_accounts=%d（旧的窗口计数已作废）",
+		c.Enabled, c.Window, c.Threshold, c.MaxAccounts)
 }
 
 // Fanout 返回当前并发扩散配置快照（观测/面板回显用）。
@@ -302,7 +306,8 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 // 面板「运行日志 → 粘性会话」靠它回答「本次请求粘性成功了吗」——只拿到 uid 分不清
 // 「粘住了」与「又换了一个号」，而这两者对上游前缀缓存命中率的含义完全不同。
 func (r *Router) ResolveForModelDetail(key, model string) (uid string, hit bool, ok bool) {
-	return r.resolveForModel(key, model, true)
+	uid, hit, ok, _ = r.resolveForModel(key, model, true)
+	return
 }
 
 // ResolveForModelGate 同 ResolveForModelDetail，但由调用方逐请求决定是否允许并发扩散。
@@ -312,19 +317,31 @@ func (r *Router) ResolveForModelDetail(key, model string) (uid string, hit bool,
 // system_split 拆分前缀、且该模型在拆分预热清单里时才传 allowFanout=true；
 // false 时即便 session_sticky.fanout.enabled=true 也完全走单号路径。
 func (r *Router) ResolveForModelGate(key, model string, allowFanout bool) (uid string, hit bool, ok bool) {
+	uid, hit, ok, _ = r.resolveForModel(key, model, allowFanout)
+	return
+}
+
+// ResolveForModelWide 同 ResolveForModelGate，额外返回 fanout：本次请求是否**真的被
+// 摊到了绑定号以外的号**（宽度已打开、且该号不是 MRU 首位）。
+//
+// 面板「粘性」列靠它把「多号并发」与「降级/重绑」区分开：两者都表现为同一个会话
+// 出现多个账号，但前者是主动摊流量，后者是绑定号出了问题。排查「关了并发还是多号」
+// 时，看这个标记就能一眼分清。
+func (r *Router) ResolveForModelWide(key, model string, allowFanout bool) (uid string, hit, ok, fanout bool) {
 	return r.resolveForModel(key, model, allowFanout)
 }
 
-func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid string, hit bool, ok bool) {
+func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid string, hit, ok, fanout bool) {
 	now := time.Now()
 	available := r.availableSet(model)
 
 	// ── 并发扩散（可选）：请求量高的会话把并发摊到多个暖号 ──
 	// handled=false（未达阈值 / 尚无绑定 / 本请求不允许扩散）时继续走下面的单号路径，
 	// 行为零变化。
-	if allowFanout && r.cfg.Fanout.Enabled {
-		if u, h, handled := r.resolveFanout(key, model, available, now); handled {
-			return u, h, u != ""
+	// 开关必须加读锁取：SetFanout 会热改它（面板保存即生效），裸读是数据竞争。
+	if allowFanout && r.fanoutEnabled() {
+		if u, h, wide, handled := r.resolveFanout(key, model, available, now); handled {
+			return u, h, u != "", wide
 		}
 	}
 
@@ -335,7 +352,7 @@ func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid strin
 	if found && !expired(e, now, r.cfg.TTL) {
 		if lead := e.lead(); lead != "" && available[lead] {
 			r.touch(key, lead, now)
-			return lead, true, true
+			return lead, true, true, false
 		}
 		// 首位不可用 → 落入慢路径，按 MRU 历史依次探测其余号（降级回暖号）。
 	}
@@ -358,7 +375,7 @@ func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid strin
 			promoted := promote(e2.uids, cand)
 			r.entries[key] = entry{uids: promoted, lastActive: now}
 			r.cfg.Store.SetBind(key, promoted[0], r.cfg.TTL)
-			return cand, true, true
+			return cand, true, true, false
 		}
 		// 全部候选「此刻」都不可用（典型：2~3 个暖号同时 inFlightFull，或一起落在
 		// 软冷却里）——这是瞬时状态，不是账号消失。★不删 entry：删掉等于把整段 MRU
@@ -370,7 +387,7 @@ func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid strin
 
 	uids := r.availableSlice(model)
 	if len(uids) == 0 {
-		return "", false, false
+		return "", false, false, false
 	}
 
 	// 双段策略：优先"空闲账号"（未被任何会话绑定的可用号），其次全池。
@@ -409,7 +426,7 @@ func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid strin
 	}
 	r.entries[key] = entry{uids: next, lastActive: now}
 	r.cfg.Store.SetBind(key, picked, r.cfg.TTL)
-	return picked, false, true
+	return picked, false, true, false
 }
 
 // resolveFanout 高请求量会话的多账号并发扩散（见 FanoutConfig）。
@@ -417,11 +434,12 @@ func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid strin
 // 返回 handled=false 表示本次不扩散：窗口计数未达阈值、或该会话还没有绑定
 // （首次分配交给单号路径），调用方继续走原本的逻辑。handled=true 时 uid 是本次
 // 应使用的账号（空串 = 此刻无可用号，与单号路径的 ok=false 同义），hit 表示该账号
-// 是否本来就是这条会话的绑定号（不是 → 本次是扩散出去的新号）。
+// 是否本来就是这条会话的绑定号，wide 表示本次是否真的摊到了绑定号以外的号
+// （宽度已开、且选中的不是 MRU 首位）。
 //
 // 每次进入都计数（一次请求算一次），窗口是固定窗口：到点归零、宽度随之收敛回 1，
 // 并把上一轮扩散出来的号清掉——「请求少就少量号」。
-func (r *Router) resolveFanout(key, model string, available map[string]bool, now time.Time) (uid string, hit, handled bool) {
+func (r *Router) resolveFanout(key, model string, available map[string]bool, now time.Time) (uid string, hit, wide, handled bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -444,13 +462,13 @@ func (r *Router) resolveFanout(key, model string, available map[string]bool, now
 	if width <= 1 {
 		// 请求量在阈值内：收敛回单号，扩散出去的号不再参与本会话。
 		fs.accounts = nil
-		return "", false, false
+		return "", false, false, false
 	}
 
 	e, found := r.entries[key]
 	if !found || expired(e, now, r.cfg.TTL) {
 		// 还没有绑定（或已过期）：首次分配必须走单号路径，那里才建 entry。
-		return "", false, false
+		return "", false, false, false
 	}
 
 	// 候选 = MRU 暖号里此刻可用的 + 上一轮扩散出来的号（仍在用就沿用，
@@ -477,7 +495,7 @@ func (r *Router) resolveFanout(key, model string, available map[string]bool, now
 		cands = append(cands, r.leastLoadedExtras(key, model, len(cands), width, seen)...)
 	}
 	if len(cands) == 0 {
-		return "", false, true // 池里没有可用号：与单号路径的 ok=false 同义
+		return "", false, false, true // 池里没有可用号：与单号路径的 ok=false 同义
 	}
 
 	// 记下不属于 MRU 的扩散号，窗口内复用。
@@ -502,7 +520,7 @@ func (r *Router) resolveFanout(key, model string, available map[string]bool, now
 		e.lastActive = now
 		r.entries[key] = e
 	}
-	return pick, e.has(pick), true
+	return pick, e.has(pick), e.lead() != pick, true
 }
 
 // leastLoadedExtras 从可用池补足并发宽度：按「在途占用率最低 → 会话哈希」排序后取。
@@ -549,6 +567,13 @@ func (r *Router) utilOf(uid string) float64 {
 		return 0
 	}
 	return r.cfg.Util(uid)
+}
+
+// fanoutEnabled 并发扩散开关。热改安全：与 SetFanout 同锁读写（裸读 cfg 是竞争）。
+func (r *Router) fanoutEnabled() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cfg.Fanout.Enabled
 }
 
 // promote 把 uid 移到列表首位（MRU 语义），其余顺序保持不变。

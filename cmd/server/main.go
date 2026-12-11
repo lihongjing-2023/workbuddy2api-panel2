@@ -193,6 +193,11 @@ func main() {
 		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
 		sessRouter.StartGC()
 		defer sessRouter.StopGC()
+		// 把生效的并发扩散参数打出来：面板保存会热更新（并再打一行），手改 config.json
+		// 不会——排查「关了还是多号」时先看运行日志里这一行。
+		fo := sessRouter.Fanout()
+		log.Printf("[session] 并发扩散：enabled=%v window=%s threshold=%d max_accounts=%d（仅对命中拆分前缀预热且模型在预热清单内的请求生效）",
+			fo.Enabled, fo.Window, fo.Threshold, fo.MaxAccounts)
 	}
 	sessCount := func() int {
 		if sessRouter != nil {
