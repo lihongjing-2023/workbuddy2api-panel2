@@ -2329,6 +2329,11 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <input type="checkbox" name="request_archive_context"></div>
             <div class="hint">开启后，「请求事件日志」点任意一行可展开当轮发出去的提示词与消息。这是<strong>用户数据</strong>：
               会以明文写进归档文件（保留 7 天），仅在排查「上游为什么拒这条请求」时临时打开。</div>
+            <label class="fld" style="margin-top:10px"><span class="lb">上下文体积上限（KiB）</span>
+              <input type="number" name="request_archive_context_max_kb" min="4" max="1024" step="1" placeholder="256">
+              <span class="hint">单条事件最多记多少上下文，超出按「丢最旧一轮」收敛（system 是 messages[0]，预算太小会被整条丢掉且不留痕迹）。
+                缺省 256；可填 4~1024，越界按边界取。内存按 100 条事件封顶，1024 即 100MB 常驻。
+                排查客户端注入的大 system 头（约 50~60KB）时保持 256 即可。改动即时生效，无需重启。</span></label>
             <div class="hint" style="margin-top:8px">归档开关、保留天数与容量上限（<code>logging.request_archive_*</code>）需手工编辑配置文件。</div>
             <div class="hr"></div>
             <label class="fld"><span class="lb">IP 黑名单</span>

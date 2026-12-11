@@ -460,6 +460,7 @@ func main() {
 		ThreeDEnabled:         cfg.Features.ThreeDEnabled,
 		RecordClientInfo:      cfg.Logging.RequestClientInfo,
 		RecordContext:         cfg.Logging.RequestArchiveContext,
+		RecordContextMaxKB:    cfg.Logging.RequestArchiveContextMaxKB,
 		HiddenModels:          livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
 		// 模型白名单（issue #68）：归一化集合 + 启用标志；空配置 = 不启用。
 		AllowedModels:    allowedModels,
@@ -654,6 +655,8 @@ func main() {
 		// 裸用/测试路径拿到同一缺省值。
 		RecordClientInfo: cfg.Logging.RequestClientInfo,
 		RecordContext:    cfg.Logging.RequestArchiveContext,
+		// 同上：热生效字段的静态回退，Live 为 nil 的裸用/测试路径拿到同一缺省值。
+		RecordContextMaxKB: cfg.Logging.RequestArchiveContextMaxKB,
 		// handler 侧第三道闸（global realm）：false（显式逃生门）时不列 global: 模型名。
 		GlobalEnabled: cfg.Global.Enabled,
 		// 模型黑名单原始条目；运行期以 livecfg 快照为准（热生效），此处供
@@ -1128,6 +1131,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ThreeDEnabled:         newCfg.Features.ThreeDEnabled,
 		RecordClientInfo:      newCfg.Logging.RequestClientInfo,
 		RecordContext:         newCfg.Logging.RequestArchiveContext,
+		RecordContextMaxKB:    newCfg.Logging.RequestArchiveContextMaxKB,
 		HiddenModels:          livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 		// 白名单热生效：与 HiddenModels 同一条快照重建通路（issue #68）。
 		AllowedModels:    newAllowedModels,

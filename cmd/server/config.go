@@ -99,6 +99,16 @@ type Config struct {
 		// 拒这条请求」时它是唯一能对上的证据，但那该是运维主动开的临时手段，
 		// 不是默认行为。热生效，无需重启。
 		RequestArchiveContext bool `json:"request_archive_context"`
+		// RequestArchiveContextMaxKB 单个事件的上下文体积上限（KiB），缺省 256。
+		//
+		// 为什么要有上限：archiveContext 超预算时按「丢最旧一轮」收敛，而 system
+		// 恰是 messages[0]——预算太小会把客户端注入的大 system 头整条丢掉且不留痕迹，
+		// 缓存命中量从此在日志里无从解释（2026-12-11 排查实案）。
+		//
+		// 取值语义：<=0 = 回落缺省 256；夹在 [4, 1024] 之间，越界按边界取。
+		// 内存按 100 条事件封顶（reqlog.recentLimit），1024KB 即 100MB 常驻。
+		// 热生效（经 livecfg 快照），无需重启。
+		RequestArchiveContextMaxKB int `json:"request_archive_context_max_kb"`
 		// PanelLogEnabled 面板「运行日志」是否按天落盘，缺省 true。
 		//
 		// 为什么默认开：内存环每频道只有 500 条，一次长会话就能把上午的行冲掉，
@@ -925,6 +935,9 @@ func Default() *Config {
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
 	c.Logging.RequestArchiveMaxMB = 100
+	// 上下文体积上限缺省 256KB：容得下客户端注入的 ~13000 token system 头
+	// （约 50~60KB）外加一段正常多轮对话；再小就会把该头整条丢进「丢最旧一轮」。
+	c.Logging.RequestArchiveContextMaxKB = 256
 	c.Logging.PanelLogEnabled = true
 	c.Logging.PanelLogRetentionDays = 7
 	c.Logging.PanelLogMaxMB = 50
@@ -1420,6 +1433,17 @@ func (c *Config) normalize() error {
 	}
 	if c.Logging.RequestArchiveMaxMB <= 0 {
 		c.Logging.RequestArchiveMaxMB = 100
+	}
+	// 上下文体积上限：<=0 回落缺省 256（零值必须等于「按缺省走」，否则旧 config.json
+	// 一升级就把上下文记录整个关掉）；其余夹到 [4, 1024]，越界按边界取而不是报错——
+	// 排查期随手改大改小不该让配置保存失败。
+	switch n := c.Logging.RequestArchiveContextMaxKB; {
+	case n <= 0:
+		c.Logging.RequestArchiveContextMaxKB = 256
+	case n < 4:
+		c.Logging.RequestArchiveContextMaxKB = 4
+	case n > 1024:
+		c.Logging.RequestArchiveContextMaxKB = 1024
 	}
 	// 面板日志的回落与请求归档各管各的：request_archive_max_mb<=0 不能顺手把
 	// panel_log_enabled 的显式 false 改回 true（false 是合法取值，不回落）。

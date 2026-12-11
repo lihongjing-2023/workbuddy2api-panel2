@@ -35,6 +35,7 @@
     "request_archive_max_mb": 100,
     "request_client_info": true,
     "request_archive_context": false,
+    "request_archive_context_max_kb": 256,
     "panel_log_enabled": true,
     "panel_log_retention_days": 7,
     "panel_log_max_mb": 50

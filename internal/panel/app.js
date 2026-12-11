@@ -2271,6 +2271,7 @@ const CFG_MAP = {
   session_sticky_enabled: ['session_sticky', 'enabled'],
   request_client_info: ['logging', 'request_client_info'],
   request_archive_context: ['logging', 'request_archive_context'],
+  request_archive_context_max_kb: ['logging', 'request_archive_context_max_kb'],
   ip_blacklist: ['security', 'ip_blacklist'],
   models_hidden: ['models', 'hidden'],
   models_allowed: ['models', 'allowed'],

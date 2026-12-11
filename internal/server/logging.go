@@ -555,17 +555,44 @@ func (t *requestTrace) captureClientInfo(r *http.Request) {
 	t.userAgent = logfmt.Truncate(r.UserAgent(), maxUserAgentLen)
 }
 
-// contextMaxBytes 单个事件的上下文上限。内存只留 100 条事件，256KB × 100 = 25.6MB
-// 封顶；归档里也是同一份（超长上下文按「丢最旧的轮次」收敛，不截成半个 JSON）。
+// contextMaxBytes 单个事件上下文的**缺省**上限（字节）。实际生效值来自
+// logging.request_archive_context_max_kb（热生效，见 archiveContextLimit），
+// 本常量只给「没接配置」的裸用/单测路径兜底。
 //
-// 取值从 16KB 抬到 256KB（2026-12-11 缓存命中排查）：16KB 下客户端注入的
+// 缺省取 256KB 而非最初的 16KB（2026-12-11 缓存命中排查）：16KB 下客户端注入的
 // ~13000 token 固定 system 头（约 50~60KB）必然超预算，被「丢最旧一轮」整条丢掉，
 // 且丢弃不留任何痕迹——面板日志里既看不到这个头，也没有它的哈希或长度，
 // 缓存命中量因此完全无法从日志解释。256KB 能容下该头加一段正常多轮对话。
 //
-// 放宽的代价：内存上限由 1.6MB 升到 25.6MB。归档侧单行读取上限是 16MB
-// （reqlog.eventLineMaxBytes），256KB 的事件行远在其下，不会被整行丢弃。
+// 内存封顶 = 100 条事件 × 本值（reqlog.recentLimit）：256KB 时 25.6MB。
+// 归档侧单行读取上限是 16MB（reqlog.eventLineMaxBytes），远在本值之上。
 const contextMaxBytes = 256 << 10
+
+// contextMaxBytesFloor 配置下限（字节）：低于它等于「基本不记」，且会让
+// 「丢最旧一轮」的收敛循环白跑很多次（每轮一次整树 Marshal）。4KB 足够
+// 看清一次短对话的结构，再小没有排查价值。
+const contextMaxBytesFloor = 4 << 10
+
+// contextMaxBytesCeil 配置上限（字节）：1MB。内存按 100 条事件封顶，1MB 即
+// 100MB 常驻；再大就不是「排查用」而是给进程加压，且归档单行会逼近读取上限。
+const contextMaxBytesCeil = 1 << 20
+
+// archiveContextLimit 把配置里的 KB 值夹到 [floor, ceil] 并换成字节。
+// kb<=0（未配置 / 旧配置没这个键）→ 缺省 contextMaxBytes，不回落成 0：
+// 零值必须等于「按缺省走」，否则旧 config.json 一升级就把上下文记录整个关掉。
+func archiveContextLimit(kb int) int {
+	if kb <= 0 {
+		return contextMaxBytes
+	}
+	n := kb << 10
+	if n < contextMaxBytesFloor {
+		return contextMaxBytesFloor
+	}
+	if n > contextMaxBytesCeil {
+		return contextMaxBytesCeil
+	}
+	return n
+}
 
 // maxStickyKeyLen 归档保留的粘性会话键字节上限。会话键是客户端可控字符串
 // （conversation_id / prompt_cache_key），不截断就能用一条请求把归档行撑大；
@@ -618,7 +645,12 @@ func messageShape(body []byte) (count int, digest, lastRole, lastDigest string, 
 // 只取这三段：tools / 采样参数 / 传输字段与「上下文」无关，体积还可能吃掉整个预算。
 // 超限时丢最旧的消息，仍超就把最后一条的 content 截断——保持输出始终是合法 JSON，
 // 面板按结构渲染而不是按截断的文本渲染。
-func archiveContext(body []byte) json.RawMessage {
+//
+// maxBytes<=0 时用缺省 contextMaxBytes：裸用/单测路径不必初始化就能拿到既有行为。
+func archiveContext(body []byte, maxBytes int) json.RawMessage {
+	if maxBytes <= 0 {
+		maxBytes = contextMaxBytes
+	}
 	var in struct {
 		System   any   `json:"system"`
 		Messages []any `json:"messages"`
@@ -640,7 +672,7 @@ func archiveContext(body []byte) json.RawMessage {
 		if err != nil {
 			return nil
 		}
-		if len(b) <= contextMaxBytes {
+		if len(b) <= maxBytes {
 			return b
 		}
 		if len(in.Messages) > 1 {
@@ -651,7 +683,7 @@ func archiveContext(body []byte) json.RawMessage {
 		// 不再拆——整条返回，超出的由上游 context 上限决定，不在这里改结构。
 		if msg, ok := in.Messages[0].(map[string]any); ok {
 			if s, ok := msg["content"].(string); ok {
-				msg["content"] = logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）"
+				msg["content"] = logfmt.Truncate(s, maxBytes/2) + "…（超长已截断）"
 				if b, err := json.Marshal(out); err == nil {
 					return b
 				}
@@ -668,10 +700,10 @@ func archiveContext(body []byte) json.RawMessage {
 	}
 	// 没有 messages、只有超长 system / prompt（大段 system 提示词）时上面那条收敛路径
 	// 不触发，这里兜一次，否则单个事件能撑到几 MB 进归档。
-	if len(b) > contextMaxBytes {
+	if len(b) > maxBytes {
 		for _, k := range []string{"system", "prompt"} {
 			if s, ok := out[k].(string); ok {
-				out[k] = logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）"
+				out[k] = logfmt.Truncate(s, maxBytes/2) + "…（超长已截断）"
 			}
 		}
 		if b, err = json.Marshal(out); err != nil {

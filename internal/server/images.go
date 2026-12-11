@@ -87,9 +87,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		return
 	}
 	// 出图也有「上下文」（prompt，编辑还有原图）：同一开关，同一处归档。
-	if h.loadLive().RecordContext {
+	if live := h.loadLive(); live.RecordContext {
 		if tr := requestTraceFrom(r); tr != nil {
-			tr.context = archiveContext(raw)
+			tr.context = archiveContext(raw, archiveContextLimit(live.RecordContextMaxKB))
 		}
 	}
 	// 上游一次只出一张（2026-11-05 实测 n=2 仍只回 1 条），按规范明确拒绝而不是静默少给。

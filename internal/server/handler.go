@@ -143,6 +143,11 @@ type Config struct {
 	// 默认不落盘。热生效，经 livecfg 快照。
 	RecordContext bool
 
+	// RecordContextMaxKB 单个事件的上下文体积上限（KiB），来自
+	// logging.request_archive_context_max_kb（缺省 256）。0 = 未配置，按缺省走。
+	// 热生效，经 livecfg 快照；夹取在 archiveContextLimit。
+	RecordContextMaxKB int
+
 	// TTSEnabled / ASREnabled 官方语音端点的静态回退（features.tts_enabled / asr_enabled）。
 	TTSEnabled bool
 	ASREnabled bool
@@ -183,6 +188,7 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		ThreeDEnabled:         h.cfg.ThreeDEnabled,
 		RecordClientInfo:      h.cfg.RecordClientInfo,
 		RecordContext:         h.cfg.RecordContext,
+		RecordContextMaxKB:    h.cfg.RecordContextMaxKB,
 		HiddenModels:          livecfg.NormalizeHiddenModels(h.cfg.ModelsHidden),
 		AllowedModels:         allowed,
 		AllowlistEnabled:      enabled,
@@ -1283,9 +1289,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// 会话上下文（面板「请求事件日志」展开看）：/messages 与 /responses 都先转成
 	// chat 体再进来，所以这一处就覆盖三条入站协议。开关关时为零值 nil，不落盘。
-	if h.loadLive().RecordContext {
+	if live := h.loadLive(); live.RecordContext {
 		if tr := requestTraceFrom(r); tr != nil {
-			tr.context = archiveContext(body)
+			tr.context = archiveContext(body, archiveContextLimit(live.RecordContextMaxKB))
 		}
 	}
 

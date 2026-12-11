@@ -408,9 +408,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if h.loadLive().RecordContext {
+	if live := h.loadLive(); live.RecordContext {
 		if tr := requestTraceFrom(r); tr != nil {
-			tr.context = archiveContext(raw)
+			tr.context = archiveContext(raw, archiveContextLimit(live.RecordContextMaxKB))
 		}
 	}
 	prompt, _ := req["prompt"].(string)

@@ -40,9 +40,12 @@ type Snapshot struct {
 	// ThreeDEnabled 混元 3D 生成总开关（features.three_d_enabled）；默认 false。
 	// 关着时 /v1/3d/* 回 403、MCP 的 generate_3d / get_3d_task 不出现在工具面里。
 	ThreeDEnabled    bool
-	RecordClientInfo bool                // 请求日志是否记录调用来源（客户端 IP / UA）
-	RecordContext    bool                // 请求事件是否记录会话上下文（system + messages）
-	HiddenModels     map[string]struct{} // 精确隐藏的模型 id（已归一化为 "cn:x"/"global:x" 全量形式）；nil = 不隐藏
+	RecordClientInfo bool // 请求日志是否记录调用来源（客户端 IP / UA）
+	RecordContext    bool // 请求事件是否记录会话上下文（system + messages）
+	// RecordContextMaxKB 单个事件的上下文体积上限（KiB）。0 = 未配置，调用方按缺省
+	// 256KB 走（见 server.archiveContextLimit）；夹取也在调用方做，这里只透传。
+	RecordContextMaxKB int
+	HiddenModels       map[string]struct{} // 精确隐藏的模型 id（已归一化为 "cn:x"/"global:x" 全量形式）；nil = 不隐藏
 	// AllowedModels 模型白名单（config models.allowed，issue #68）：已归一化为
 	// "cn:x"/"global:x" 全量形式的精确 id 集合；nil = 未启用（默认放行所有模型）。
 	// 与 HiddenModels 完全对称：Hidden 是「可见集合再剔除」，Allowed 是「可能可见」集合。
