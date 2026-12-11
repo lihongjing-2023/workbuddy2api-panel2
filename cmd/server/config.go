@@ -682,6 +682,51 @@ type Config struct {
 		SystemOnly bool `json:"system_only"`
 	} `json:"session_sticky"`
 
+	// SystemSplit 系统提示拆分（见 internal/sysplit）。默认关闭，整条链路零改动。
+	//
+	// 解决什么：调用方的 system 由「固定前缀 + 每轮都变的动态段」拼成时，整条 system
+	// 逐字进派生键与出站前缀 —— 粘性键每轮都变（同会话被轮换到不同账号）、上游前缀
+	// 缓存整段 miss。开启后拆成 system(固定前缀) + 固定锚点 + 原其余消息 + 末尾
+	// user(动态段)：派生键与缓存前缀都只依赖稳定前缀，动态段离生成位置更近、强调效果
+	// 不降反升。一个字符都不改（前缀 + 动态段拼回去逐字等于原 system）。
+	//
+	// 面板保存后经 handler.SetSystemSplitPolicy 热生效，无需重启。
+	SystemSplit struct {
+		// Enabled 总开关；false = 不拆（行为与没有该功能完全一致）。
+		Enabled bool `json:"enabled"`
+		// Prefix 显式固定前缀（逐字使用，不匹配即不拆、永不因不匹配解锁）。
+		// 空 = 自动探索（AutoExplore）。
+		Prefix string `json:"prefix"`
+		// AutoExplore 前缀为空时自动探索：采样若干条**不同**的 system 求最长公共前缀，
+		// 样本数与长度达阈后锁定；锁定后不再变动，客户端模板真变了（连续多次不匹配）才解锁重探索。
+		AutoExplore bool `json:"auto_explore"`
+		// ExploreSamples 锁定前缀所需的不同 system 样本数；<=0 回落 3。
+		ExploreSamples int `json:"explore_samples"`
+		// MinPrefixBytes 前缀最短字节数；<=0 回落 512。太短的前缀多半是巧合公共开头，
+		// 拆了既不省缓存也不稳粘性。
+		MinPrefixBytes int `json:"min_prefix_bytes"`
+		// MaxPrefixBytes 采样保留的 system 头部字节上限；<=0 回落 65536。
+		MaxPrefixBytes int `json:"max_prefix_bytes"`
+		// Anchor 插在固定前缀之后的锚点 user 消息内容；空回落 "start"。
+		// 必须非空且固定（空串不落盘、内容一变即视为新前缀）。预热串用的就是它。
+		Anchor string `json:"anchor"`
+		// NoAnchor 不插锚点（system 之后直接接原其余消息）。此时前缀不以 user 结尾，
+		// 上游不落盘，warmup 也不生效。
+		NoAnchor bool `json:"no_anchor"`
+		// TailRole 动态段追加到末尾时的角色；只允许 "user"（其它值保存即报错）。
+		TailRole string `json:"tail_role"`
+		// Models 生效模型清单（"cn:xxx" / "global:xxx" 精确到域，裸名两域共用）；空 = 全部。
+		Models []string `json:"models,omitempty"`
+		// WarmupEnabled 拆分前缀预热总开关（见 internal/upstream/split_warmup.go）。
+		WarmupEnabled bool `json:"warmup_enabled"`
+		// WarmupModels 预热模型清单；空 = 不预热（预热是计费请求，必须显式 opt-in）。
+		WarmupModels []string `json:"warmup_models,omitempty"`
+		// WarmupThreshold 同一固定前缀在窗口内出现多少次才触发预热；<=0 回落 3。
+		WarmupThreshold int `json:"warmup_threshold"`
+		// WarmupWindowSeconds 计数时间窗（秒）；<=0 回落 60。
+		WarmupWindowSeconds int `json:"warmup_window_seconds"`
+	} `json:"system_split"`
+
 	// Jitter 在 schedule 里。下面几段缺省关闭，旧配置行为不变。
 	Admin struct {
 		Enabled      bool   `json:"enabled"`
@@ -1290,6 +1335,31 @@ func applyEnv(c *Config) {
 			c.CacheWarmup.WindowSeconds = n
 		}
 	}
+	// 系统提示拆分（system_split 节）。bool 解析失败视为不生效（与其它 env 同口径）。
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.SystemSplit.Enabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_PREFIX"); v != "" {
+		c.SystemSplit.Prefix = v
+	}
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_AUTO_EXPLORE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.SystemSplit.AutoExplore = b
+		}
+	}
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_MODELS"); v != "" {
+		c.SystemSplit.Models = strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+	}
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_WARMUP_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.SystemSplit.WarmupEnabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_WARMUP_MODELS"); v != "" {
+		c.SystemSplit.WarmupModels = strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
 	}
@@ -1388,6 +1458,12 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_CACHE_WARMUP_ANCHOR", "cache_warmup.anchor", ""},
 		{"WB2A_CACHE_WARMUP_THRESHOLD", "cache_warmup.threshold", "int"},
 		{"WB2A_CACHE_WARMUP_WINDOW_SECONDS", "cache_warmup.window_seconds", "int"},
+		{"WB2A_SYSTEM_SPLIT_ENABLED", "system_split.enabled", "bool"},
+		{"WB2A_SYSTEM_SPLIT_PREFIX", "system_split.prefix", ""},
+		{"WB2A_SYSTEM_SPLIT_AUTO_EXPLORE", "system_split.auto_explore", "bool"},
+		{"WB2A_SYSTEM_SPLIT_MODELS", "system_split.models", ""},
+		{"WB2A_SYSTEM_SPLIT_WARMUP_ENABLED", "system_split.warmup_enabled", "bool"},
+		{"WB2A_SYSTEM_SPLIT_WARMUP_MODELS", "system_split.warmup_models", ""},
 		{"WB2A_EXPIRING_SOON", "pool.expiring_soon", ""}, {"WB2A_PREFER_EXPIRING", "pool.prefer_expiring", "bool"},
 		{"WB2A_SCHEDULE_JITTER_MINUTES", "schedule.jitter_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MINUTES", "schedule.account_spread_minutes", "int"},
@@ -1451,6 +1527,9 @@ func (c *Config) normalize() error {
 		return err
 	}
 	if err = c.normalizeCacheWarmup(); err != nil {
+		return err
+	}
+	if err = c.normalizeSystemSplit(); err != nil {
 		return err
 	}
 	// 入站黑名单逐项校验（issue #244）：写错的条目静默跳过等于假安全——运维以为
@@ -1962,6 +2041,26 @@ func (c *Config) normalizeCacheWarmup() error {
 		c.CacheWarmup.WindowSeconds = upstream.DefaultCacheWarmWindowSeconds
 	}
 	c.CacheWarmup.Models = normalizeNoThinkModels(c.CacheWarmup.Models)
+	return nil
+}
+
+// normalizeSystemSplit 校验并规范化 system_split 节（系统提示拆分）。
+//
+// 数值默认值由 sysplit.Policy.Normalized / upstream.SplitWarmupPolicy.Normalized 在
+// 运行时补全（0 = 回落默认），这里只做「写错就点名」的校验：
+//   - tail_role 只允许 user：动态段追加在末尾，assistant 结尾的串上游不落盘、
+//     system 结尾可能被判首条不是 system 的同类渠道校验，收益为零风险不为零；
+//   - no_anchor=true 时锚点无意义，但仍保留配置（预热会自动跳过，不算错配）。
+func (c *Config) normalizeSystemSplit() error {
+	s := &c.SystemSplit
+	switch v := strings.ToLower(strings.TrimSpace(s.TailRole)); v {
+	case "", "user":
+		s.TailRole = v
+	default:
+		return fmt.Errorf("system_split.tail_role: %q 不是合法值（只允许 user）", s.TailRole)
+	}
+	s.Models = normalizeNoThinkModels(s.Models)
+	s.WarmupModels = normalizeNoThinkModels(s.WarmupModels)
 	return nil
 }
 

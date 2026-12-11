@@ -204,6 +204,24 @@
     "_comment": "system_only: 派生会话键只看第一条 system 消息、不再要求首条 user（默认 false）。适用「固定 system + 单条 user」的任务——首条 user 每轮都变时按 user 派生等于每轮换号、固定前缀缓存全 miss。代价：system 相同的不同会话共享同一个绑定号；没有 system 的请求仍不派生；显式会话键（conversation_id 等）不受影响。改动需重启生效。",
     "system_only": false
   },
+  "system_split": {
+    "_comment": "系统提示拆分（默认关闭，整条链路零改动）。把「固定前缀 + 每轮动态段」形态的客户端 system 拆成 system(固定前缀) + 固定锚点 + 原其余消息 + 末尾 user(动态段)：派生粘性键与上游前缀缓存都只依赖稳定前缀，动态段离生成位置更近。一个字符都不改（前缀 + 动态段拼回去逐字等于原 system）。prefix 非空 = 逐字使用、不匹配即不拆；留空且 auto_explore=true = 采样若干条不同 system 求最长公共前缀、达阈后锁定（锁定后不再变动，客户端模板真变了才解锁重探索）。保存即热生效。",
+    "enabled": false,
+    "prefix": "",
+    "auto_explore": true,
+    "explore_samples": 3,
+    "min_prefix_bytes": 512,
+    "max_prefix_bytes": 65536,
+    "anchor": "start",
+    "no_anchor": false,
+    "tail_role": "user",
+    "models": [],
+    "_comment_warmup": "拆分前缀预热：预热串 = 前导 system 块（固定前缀）+ 锚点，max_tokens=1 且关思考，连发 2 次（落盘 + 确认命中）。warmup_models 为空 = 不预热（预热是计费请求，必须显式 opt-in）；cache_warmup 已覆盖同一模型时不重复预热。",
+    "warmup_enabled": false,
+    "warmup_models": [],
+    "warmup_threshold": 3,
+    "warmup_window_seconds": 60
+  },
   "admin": {
     "enabled": false,
     "audit_enabled": false,

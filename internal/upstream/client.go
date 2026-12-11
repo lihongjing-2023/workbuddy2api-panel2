@@ -1055,6 +1055,16 @@ type Client struct {
 	cacheWarmLast    map[string]string         // (账号|域|模型) → 最近一次账号键
 	cacheWarmRunning atomic.Int32
 
+	// splitWarmPolicy 拆分前缀预热策略（config system_split.warmup_*，见 split_warmup.go）：
+	// 同 cacheWarmPolicy 的口径——面板保存热更新，读侧只读快照。
+	splitWarmPolicy atomic.Pointer[SplitWarmupPolicy]
+	// splitWarmMu 保护拆分预热的热度/账号状态表；网络 I/O 不在锁内。
+	splitWarmMu      sync.Mutex
+	splitWarmHot     map[string]*splitWarmHot  // 跨账号热度（域|模型|前导 system 哈希）
+	splitWarmAcct    map[string]*splitWarmAcct // 账号级预热状态
+	splitWarmLast    map[string]string         // (账号|域|模型) → 最近一次账号键
+	splitWarmRunning atomic.Int32
+
 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 	// 空 = 默认官方形态：chat/refresh/FetchModels 走
 	// `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cliVer>`；billing 走 `WorkBuddy/<ver>`
@@ -1889,6 +1899,11 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	// 失败只记日志，不影响真实请求（见 cache_warmup.go）。
 	if warmPlan != nil {
 		c.prewarmBeforeSend(ctx, a, meta, warmPlan)
+	}
+	// 拆分前缀预热（见 split_warmup.go）：system_split 把「固定前缀 + 动态段」拆开后，
+	// 前导 system 块恒为固定前缀，这里识别该前缀并在冷号上先落盘。只读 prepared，不改 body。
+	if splitPlan := c.planSplitWarm(prepared, a.Realm(), a.UID); splitPlan != nil {
+		c.prewarmSplitBeforeSend(ctx, a, meta, splitPlan)
 	}
 	return c.sendPrepared(ctx, a, prepared, clientIP, meta, timing)
 }

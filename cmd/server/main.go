@@ -38,6 +38,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
 	"github.com/misakano7545/workbuddy2api-panel/internal/server"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
+	"github.com/misakano7545/workbuddy2api-panel/internal/sysplit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
@@ -278,6 +279,13 @@ func main() {
 		log.Printf("缓存预热已启用：%s（锚点 %q，窗口 %ds 内出现 %d 次且本次未命中即预热）",
 			strings.Join(cfg.CacheWarmup.Models, ", "), cfg.CacheWarmup.Anchor,
 			cfg.CacheWarmup.WindowSeconds, cfg.CacheWarmup.Threshold)
+	}
+	// 系统提示拆分（system_split 节）：启动装配 + 面板保存热更新（经 gw.SetSystemSplitPolicy）。
+	sysSplitter := sysplit.New(sysplitPolicyOf(cfg))
+	up.SetSplitWarmupPolicy(splitWarmupPolicyOf(cfg))
+	if cfg.SystemSplit.Enabled {
+		log.Printf("系统提示拆分已启用：%s（锚点 %q，tail_role=%s）",
+			sysSplitDesc(cfg), sysSplitAnchorOf(cfg), cfg.SystemSplit.TailRole)
 	}
 	if cfg.Thinking.Enabled {
 		priority := "客户端优先（只在缺档时补默认档）"
@@ -647,6 +655,7 @@ func main() {
 		StickyCount:       sessCount,
 		StickyMaxMessages: cfg.SessionSticky.MaxMessages,
 		StickySystemOnly:  cfg.SessionSticky.SystemOnly,
+		SystemSplit:       sysSplitter,
 		RedisMode:         redisMode,
 		SoftCooldown:      cfg.SoftRateDur,
 		Panel:             pn,
@@ -1047,6 +1056,70 @@ func cacheWarmupPolicyOf(cfg *Config) *upstream.CacheWarmupPolicy {
 	}
 }
 
+// sysplitPolicyOf 把 config system_split 节转成 sysplit 运行时策略（默认值由
+// sysplit.Policy.Normalized 在装配时补全）。
+func sysplitPolicyOf(cfg *Config) sysplit.Policy {
+	if cfg == nil {
+		return sysplit.Policy{}
+	}
+	s := cfg.SystemSplit
+	return sysplit.Policy{
+		Enabled:        s.Enabled,
+		Prefix:         s.Prefix,
+		AutoExplore:    s.AutoExplore,
+		ExploreSamples: s.ExploreSamples,
+		MinPrefixBytes: s.MinPrefixBytes,
+		MaxPrefixBytes: s.MaxPrefixBytes,
+		Anchor:         s.Anchor,
+		NoAnchor:       s.NoAnchor,
+		TailRole:       s.TailRole,
+		Models:         s.Models,
+	}
+}
+
+// sysSplitAnchorOf 拆分实际插入的锚点内容（与 sysplit.Policy.Normalized 同口径）。
+// 预热策略必须用它：锚点对不上就识别不到拆分前缀，宁可不预热也不发对不上的串。
+func sysSplitAnchorOf(cfg *Config) string {
+	if cfg == nil {
+		return sysplit.DefaultAnchor
+	}
+	return sysplit.Policy{Anchor: cfg.SystemSplit.Anchor}.Normalized().Anchor
+}
+
+// splitWarmupPolicyOf 拆分前缀预热策略；未启用拆分、未启用预热或清单为空时返回 nil
+// （= 关闭）。预热是计费请求，必须显式 opt-in。
+func splitWarmupPolicyOf(cfg *Config) *upstream.SplitWarmupPolicy {
+	if cfg == nil || !cfg.SystemSplit.Enabled || !cfg.SystemSplit.WarmupEnabled ||
+		len(cfg.SystemSplit.WarmupModels) == 0 {
+		return nil
+	}
+	return &upstream.SplitWarmupPolicy{
+		Enabled:       true,
+		Models:        cfg.SystemSplit.WarmupModels,
+		Anchor:        sysSplitAnchorOf(cfg),
+		Threshold:     cfg.SystemSplit.WarmupThreshold,
+		WindowSeconds: cfg.SystemSplit.WarmupWindowSeconds,
+	}
+}
+
+// sysSplitDesc 启动日志用的拆分策略描述。
+func sysSplitDesc(cfg *Config) string {
+	s := cfg.SystemSplit
+	scope := "全部模型"
+	if len(s.Models) > 0 {
+		scope = strings.Join(s.Models, ", ")
+	}
+	if s.Prefix != "" {
+		return fmt.Sprintf("固定前缀 %d 字节（显式配置，不匹配即不拆），生效范围 %s", len(s.Prefix), scope)
+	}
+	if s.AutoExplore {
+		return fmt.Sprintf("自动探索（%d 条不同 system 样本、公共前缀 ≥%d 字节后锁定），生效范围 %s",
+			sysplitPolicyOf(cfg).Normalized().ExploreSamples,
+			sysplitPolicyOf(cfg).Normalized().MinPrefixBytes, scope)
+	}
+	return "未配置前缀且未开启自动探索（不会拆分任何请求），生效范围 " + scope
+}
+
 // updateSettingsFrom 把 config 的 update 段翻成 updater.Settings（issue #198）。
 //
 // 单独抽成函数是因为「启动装配」与「配置保存后热更新」两处必须用同一口 IO——
@@ -1194,6 +1267,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
 	// 缓存预热热生效：清单/锚点/阈值/窗口变化后下一次 chat 即按新策略（计数表随之重置）。
 	up.SetCacheWarmupPolicy(cacheWarmupPolicyOf(newCfg))
+	// 系统提示拆分热生效：策略变更会重置自动探索的样本与锁定前缀（前缀变了旧结论作废）。
+	up.SetSplitWarmupPolicy(splitWarmupPolicyOf(newCfg))
+	if gw != nil {
+		gw.SetSystemSplitPolicy(sysplitPolicyOf(newCfg))
+	}
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)

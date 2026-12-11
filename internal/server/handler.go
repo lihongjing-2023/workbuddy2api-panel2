@@ -26,6 +26,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
+	"github.com/misakano7545/workbuddy2api-panel/internal/sysplit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
 )
@@ -56,6 +57,12 @@ type Config struct {
 	// 稳定落到同一个号（固定前缀缓存才谈得上复用）；代价是 system 相同的不同会话
 	// 共享一个绑定号。显式会话键（conversation_id 等）不受影响。
 	StickySystemOnly bool
+	// SystemSplit 系统提示拆分器（config system_split；nil = 关闭，整条链路零改动）。
+	// 把「固定前缀 + 每轮动态段」形态的客户端 system 拆成
+	// system(固定前缀) + 固定锚点 + 原其余消息 + 末尾 user(动态段)，
+	// 让派生粘性键与上游前缀缓存都只依赖稳定前缀。见 internal/sysplit。
+	// 策略经 SetSystemSplitPolicy 热更新；拆分器实例本身在进程内常驻。
+	SystemSplit *sysplit.Splitter
 	// RedisMode 观测字段（"upstash" / "noop"），供 /status 透出。
 	RedisMode    string
 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
@@ -201,6 +208,16 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		ModelAliasChains:      livecfg.NormalizeModelAliasChains(h.cfg.ModelsAliases),
 		IPBlacklist:           livecfg.NormalizeIPBlacklist(h.cfg.IPBlacklist),
 	}
+}
+
+// SetSystemSplitPolicy 热更新系统提示拆分策略（面板保存配置后调用）。
+// 拆分器实例为 nil（未装配）时静默忽略；策略变更会重置自动探索的样本与锁定前缀，
+// 因为前缀变了旧的探索结论不再作数。
+func (h *Handler) SetSystemSplitPolicy(p sysplit.Policy) {
+	if h == nil || h.cfg.SystemSplit == nil {
+		return
+	}
+	h.cfg.SystemSplit.SetPolicy(p)
 }
 
 // ipBlocked 报告入站请求是否命中 security.ip_blacklist（issue #244）。
@@ -1662,6 +1679,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// slotWaited 本次请求是否已经为「号都在途占满」等过一轮名额（issue #117）。
 	slotWaited := false
 
+	// 系统提示拆分（见 internal/sysplit）：把「固定前缀 + 每轮动态段」形态的客户端 system
+	// 拆成 system(固定前缀) + 固定锚点 + 原其余消息 + 末尾 user(动态段)。
+	//
+	// 必须在**粘性键派生之前**做：派生键（system_only 口径）只看拆分后的固定前缀，
+	// 同前缀的请求才粘得住同一个账号；也必须在出站改写之前做，锚点才落在稳定前缀里。
+	// 轮级键 turnKey 与消息形状仍取**拆分前**的原文（见下）——拆分会在末尾追加一条
+	// user 消息，拿它派生轮级键会把「一轮」的聚合主键带偏。
+	preSplitBody := body
+	if sp := h.cfg.SystemSplit; sp != nil {
+		if nb, ok := sp.Split(body, realm, bareModel); ok {
+			body = nb
+		}
+	}
+
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
@@ -1736,8 +1767,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.stickyUID = uidPrefix(stickyResolvedUID)
 		st.stickyState = stickyState
 		// 消息形状（条数 + 内容摘要）：同一个粘性会话里逐条比对就能看出消息怎么变的，
-		// 不需要开 request_archive_context（那份才含提示词正文）。
-		if n, digest, lastRole, lastDigest, lastLen, ok := messageShape(body); ok {
+		// 不需要开 request_archive_context（那份才含提示词正文）。取**拆分前**的原文：
+		// 拆分后的条数恒多两条（锚点 + 动态段），看不出客户端真实发了什么。
+		if n, digest, lastRole, lastDigest, lastLen, ok := messageShape(preSplitBody); ok {
 			st.msgCount = n
 			st.msgDigest = digest
 			st.msgLastRole = lastRole
@@ -1752,11 +1784,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 清空重生成），故不再限 sessKey=="" 才计算；sessKey 由下方派生处以复合键方式
 	// 入键（防不同会话同轮文本互撞）。
 	// 必须在下方 prompt.Rewrite 之前取——改写会动 messages 内容，之后取会让键漂移。
-	turnKey := session.TurnKey(body)
+	// 同样取**拆分前**的原文：system_split 会在末尾追加一条 user（动态段），拿它派生
+	// 轮级键会把「一轮」的聚合主键带偏（动态段每轮都变）。
+	turnKey := session.TurnKey(preSplitBody)
 
 	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
 	// 同理）。11133「模型不支持图片」指向的前提。
-	reqHasImage := imagePartIfPresent(body)
+	reqHasImage := imagePartIfPresent(preSplitBody)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
@@ -2863,6 +2897,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 不占在途名额、不进请求日志。
 			if h.cfg.Upstream != nil {
 				h.cfg.Upstream.NoteCacheWarmupOutcome(acct, realm, served, chatMeta, int64(st.cacheHit), st.hasCache)
+				// 拆分前缀预热兜底（见 upstream/split_warmup.go）：与通用预热同口径，
+				// hit>0 标记已预热、hit=0 且前缀已热时异步补一次。
+				h.cfg.Upstream.NoteSplitWarmOutcome(acct, realm, served, chatMeta, int64(st.cacheHit), st.hasCache)
 			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
@@ -3013,6 +3050,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 缓存预热兜底：与流式路径同口径（见上方流式分支的注释）。
 		if h.cfg.Upstream != nil {
 			h.cfg.Upstream.NoteCacheWarmupOutcome(acct, realm, served, chatMeta, int64(st.cacheHit), st.hasCache)
+			h.cfg.Upstream.NoteSplitWarmOutcome(acct, realm, served, chatMeta, int64(st.cacheHit), st.hasCache)
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {

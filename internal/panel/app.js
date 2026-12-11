@@ -2286,6 +2286,20 @@ const CFG_MAP = {
   cache_warmup_anchor: ['cache_warmup', 'anchor'],
   cache_warmup_threshold: ['cache_warmup', 'threshold'],
   cache_warmup_window_seconds: ['cache_warmup', 'window_seconds'],
+  system_split_enabled: ['system_split', 'enabled'],
+  system_split_prefix: ['system_split', 'prefix'],
+  system_split_auto_explore: ['system_split', 'auto_explore'],
+  system_split_explore_samples: ['system_split', 'explore_samples'],
+  system_split_min_prefix_bytes: ['system_split', 'min_prefix_bytes'],
+  system_split_max_prefix_bytes: ['system_split', 'max_prefix_bytes'],
+  system_split_anchor: ['system_split', 'anchor'],
+  system_split_no_anchor: ['system_split', 'no_anchor'],
+  system_split_tail_role: ['system_split', 'tail_role'],
+  system_split_models: ['system_split', 'models'],
+  system_split_warmup_enabled: ['system_split', 'warmup_enabled'],
+  system_split_warmup_models: ['system_split', 'warmup_models'],
+  system_split_warmup_threshold: ['system_split', 'warmup_threshold'],
+  system_split_warmup_window_seconds: ['system_split', 'warmup_window_seconds'],
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
   global_chat_base: ['global', 'chat_base'], global_billing_base: ['global', 'billing_base'],
 };
@@ -2300,7 +2314,7 @@ const CFG_MAP = {
  * 刻意不含 api_key：清空它 = 关闭整个鉴权，误触代价是网关变成无鉴权公开服务。
  * 该字段（以及提示文案"留空 = 不鉴权"与现状不符的问题）单独处理。
  */
-const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm']);
+const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'system_split_prefix', 'system_split_anchor']);
 
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
@@ -2406,7 +2420,7 @@ function collectConfig() {
       }
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。
       // 白名单同款语义（issue #68）：空串显式发空数组 = 关闭白名单。
-      else if (name === 'models_hidden' || name === 'models_allowed' || name === 'thinking_no_think_models' || name === 'cache_warmup_models') v = raw.split(/[,，\s]+/).filter(Boolean);
+      else if (name === 'models_hidden' || name === 'models_allowed' || name === 'thinking_no_think_models' || name === 'cache_warmup_models' || name === 'system_split_models' || name === 'system_split_warmup_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
       else if (name === 'ip_blacklist') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 模型映射：条目用分号/换行分隔；值里用 | 分隔多个候选，按顺序降级。

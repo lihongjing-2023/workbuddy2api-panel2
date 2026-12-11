@@ -2342,6 +2342,56 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         </div>
 
         <div class="box">
+          <header><h3>系统提示拆分</h3></header>
+          <div class="pad">
+            <div class="switch"><span class="lb">启用系统提示拆分</span>
+              <input type="checkbox" name="system_split_enabled"></div>
+            <div class="hint">把「固定前缀 + 每轮动态段」形态的客户端 system 拆成
+              <code>system(固定前缀) + 固定锚点 + 原其余消息 + 末尾 user(动态段)</code>：
+              派生粘性键与上游前缀缓存都只依赖稳定前缀，动态段离生成位置更近、强调效果不降反升。
+              一个字符都不改（前缀 + 动态段拼回去逐字等于原 system）。默认关闭，保存即热生效</div>
+            <label class="fld"><span class="lb">固定 system 前缀</span>
+              <textarea name="system_split_prefix" rows="4" placeholder="留空 = 自动探索"></textarea>
+              <span class="hint">逐字使用；不匹配即不拆（安全降级）、永不因不匹配解锁。留空且开启「自动探索」时由网关采样求最长公共前缀</span></label>
+            <div class="switch" style="margin-top:10px"><span class="lb">自动探索前缀</span>
+              <input type="checkbox" name="system_split_auto_explore"></div>
+            <div class="hint" style="margin-top:6px">采样若干条<strong>不同</strong>的 system 求最长公共前缀，样本数与长度达阈后锁定；锁定后不再变动（前缀一抖，粘性键与缓存槽全废），客户端模板真变了（连续多次不匹配）才解锁重探索</div>
+            <label class="fld"><span class="lb">锁定所需样本数</span>
+              <input type="number" name="system_split_explore_samples" min="1" max="16" step="1" placeholder="3">
+              <span class="hint">留空/≤0 回落 3</span></label>
+            <label class="fld"><span class="lb">前缀最短字节数</span>
+              <input type="number" name="system_split_min_prefix_bytes" min="1" step="1" placeholder="512">
+              <span class="hint">太短的前缀多半是巧合公共开头，拆了既不省缓存也不稳粘性；留空/≤0 回落 512</span></label>
+            <label class="fld"><span class="lb">采样字节上限</span>
+              <input type="number" name="system_split_max_prefix_bytes" min="1" step="1" placeholder="65536">
+              <span class="hint">采样时保留的 system 头部字节上限（防超长 system 把内存打满）；留空/≤0 回落 65536</span></label>
+            <label class="fld"><span class="lb">锚点内容</span>
+              <input name="system_split_anchor" placeholder="start">
+              <span class="hint">插在固定前缀之后的一条固定 user 消息。必须非空且固定（空串不落盘、内容一变即视为新前缀）；留空回落 <code>start</code>。前缀之后紧跟 tool 结果时不插锚点（会打断 tool 配对）</span></label>
+            <div class="switch" style="margin-top:10px"><span class="lb">不插锚点</span>
+              <input type="checkbox" name="system_split_no_anchor"></div>
+            <div class="hint" style="margin-top:6px">开启后 system 之后直接接原其余消息。此时前缀不以 user 结尾，上游不落盘，下面的预热也不会生效</div>
+            <label class="fld"><span class="lb">动态段角色</span>
+              <input name="system_split_tail_role" placeholder="user">
+              <span class="hint">只允许 <code>user</code>（其它值保存会被拒绝）</span></label>
+            <label class="fld"><span class="lb">生效模型清单</span>
+              <input name="system_split_models" placeholder="cn:hy4flash-free, cn:hy4flash">
+              <span class="hint">逗号/空白分隔；裸名两域生效，cn: / global: 只在该域。留空 = 全部模型</span></label>
+            <div class="switch" style="margin-top:10px"><span class="lb">启用拆分前缀预热</span>
+              <input type="checkbox" name="system_split_warmup_enabled"></div>
+            <label class="fld"><span class="lb">预热模型清单</span>
+              <input name="system_split_warmup_models" placeholder="cn:hy4flash-free, cn:hy4flash">
+              <span class="hint">预热串 = 前导 system 块（固定前缀）+ 锚点，<code>max_tokens=1</code> 且关思考，连发 2 次（落盘 + 确认命中）。清单为空 = 不预热（预热是计费请求，必须显式 opt-in）；「缓存预热」已覆盖同一模型时不重复预热</span></label>
+            <label class="fld"><span class="lb">预热触发次数阈值</span>
+              <input type="number" name="system_split_warmup_threshold" min="1" max="100" step="1" placeholder="3">
+              <span class="hint">同一固定前缀在时间窗内出现多少次才触发；留空/≤0 回落 3</span></label>
+            <label class="fld"><span class="lb">预热计数时间窗（秒）</span>
+              <input type="number" name="system_split_warmup_window_seconds" min="1" max="3600" step="1" placeholder="60">
+              <span class="hint">窗口过期后计数归零重算；留空/≤0 回落 60</span></label>
+          </div>
+        </div>
+
+        <div class="box">
           <header><h3>日志</h3></header>
           <div class="pad">
             <div class="switch"><span class="lb">记录调用来源（客户端 IP / User-Agent）</span>
