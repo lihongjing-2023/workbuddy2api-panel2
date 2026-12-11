@@ -681,6 +681,20 @@ type Config struct {
 		// system 前缀的请求稳定落到同一个号。代价：system 相同的不同会话共享一个绑定号；
 		// 没有 system 的请求仍不派生（退回普通轮换）；显式会话键不受影响。
 		SystemOnly bool `json:"system_only"`
+		// Fanout 多账号粘性并发（见 session.FanoutConfig）。
+		//
+		// 固定 system 前缀预热到多个号之后，粘性仍把同一前缀的请求钉在一个号上；
+		// 请求一多这个号就是在途占满、其余号闲置。开启后按窗口内请求量开宽：
+		// 宽度 = 1 + 窗口内请求数 / threshold（封顶 max_accounts）。只对命中
+		// system_split 拆分前缀、且该模型在拆分预热清单里的请求生效。只有并发请求
+		// 才真的摊开——顺序请求在途为 0，仍回到 MRU 首位，前缀缓存不跳号。
+		// 面板保存即热生效（Handler.SetSessionFanout）。
+		Fanout struct {
+			Enabled     bool   `json:"enabled"`      // 默认 true（低于阈值时行为与关闭完全一致）
+			Window      string `json:"window"`       // 计数窗口，默认 "5m"
+			Threshold   int    `json:"threshold"`    // 每多开一个号所需请求数，默认 50
+			MaxAccounts int    `json:"max_accounts"` // 宽度上限，默认 4；0 = 默认值
+		} `json:"fanout"`
 	} `json:"session_sticky"`
 
 	// SystemSplit 系统提示拆分（见 internal/sysplit）。默认关闭，整条链路零改动。
@@ -781,6 +795,7 @@ type Config struct {
 	DegradeCooldownMaxD    time.Duration `json:"-"`
 	SessionTTL             time.Duration `json:"-"`
 	SessionGCInterval      time.Duration `json:"-"`
+	SessionFanoutWindow    time.Duration `json:"-"` // 并发扩散计数窗口（默认 5m）
 	BalanceRefreshInterval time.Duration `json:"-"` // 0 = 不启动（enabled=false）
 	TaskSweepInterval      time.Duration `json:"-"` // 0 = 不启动（task_sweep_enabled=false）
 	ExpiringSoonDur        time.Duration `json:"-"`
@@ -1108,6 +1123,12 @@ func Default() *Config {
 	c.SessionSticky.GCInterval = "5m"
 	// 每会话保留 3 个候选号（暖号复用）；超长不钉默认关（0）。
 	c.SessionSticky.HistoryDepth = 3
+	// 高请求量多号并发：5 分钟内同一会话 50 次以上才开第 2 个号（100 次 → 3 个），
+	// 封顶 4 个。低于阈值时与关闭完全一致，顺序请求也不会跳号。
+	c.SessionSticky.Fanout.Enabled = true
+	c.SessionSticky.Fanout.Window = "5m"
+	c.SessionSticky.Fanout.Threshold = 50
+	c.SessionSticky.Fanout.MaxAccounts = 4
 	// 连接池按凭据隔离默认开启：这是身份隔离的一部分，不是性能调优。
 	connPoolOn := true
 	c.Upstream.ConnPoolPerCredential = &connPoolOn
@@ -1678,6 +1699,25 @@ func (c *Config) normalize() error {
 	}
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
+	}
+	// 并发扩散窗口：空 / 非正回落默认 5m（Default 已置；这里兜住手写的 "-5m" 之类）。
+	if c.SessionSticky.Fanout.Window == "" {
+		c.SessionSticky.Fanout.Window = "5m"
+	}
+	if c.SessionFanoutWindow, err = time.ParseDuration(c.SessionSticky.Fanout.Window); err != nil {
+		return fmt.Errorf("session_sticky.fanout.window: %w", err)
+	}
+	if c.SessionFanoutWindow <= 0 {
+		c.SessionFanoutWindow = 5 * time.Minute
+		c.SessionSticky.Fanout.Window = "5m"
+	}
+	// 阈值 / 宽度上限：<=0 视为「用默认」（session.New 内取 50 / 4），不在这里落死值，
+	// 免得面板显示一个用户没写过的数。
+	if c.SessionSticky.Fanout.Threshold < 0 {
+		c.SessionSticky.Fanout.Threshold = 0
+	}
+	if c.SessionSticky.Fanout.MaxAccounts < 0 {
+		c.SessionSticky.Fanout.MaxAccounts = 0
 	}
 	// 负值视为「用默认」：HistoryDepth 0/负 → session.New 内取 3；MaxMessages 负 → 不限。
 	if c.SessionSticky.HistoryDepth < 0 {

@@ -1302,3 +1302,43 @@ func TestSessionStickySystemOnly(t *testing.T) {
 		t.Fatal("system_only=true 应被解析")
 	}
 }
+
+// TestSessionStickyFanout session_sticky.fanout：高请求量会话的多号并发。
+// 缺省值必须可用（enabled/5m/50/4），窗口要能解析成时长，非法值 fail fast。
+func TestSessionStickyFanout(t *testing.T) {
+	def := Default()
+	if err := def.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if !def.SessionSticky.Fanout.Enabled || def.SessionSticky.Fanout.Window != "5m" ||
+		def.SessionSticky.Fanout.Threshold != 50 || def.SessionSticky.Fanout.MaxAccounts != 4 {
+		t.Fatalf("默认并发扩散应 enabled=true/5m/50/4: %+v", def.SessionSticky.Fanout)
+	}
+	if def.SessionFanoutWindow.String() != "5m0s" {
+		t.Fatalf("解析后的窗口应为 5m, got %v", def.SessionFanoutWindow)
+	}
+
+	c, err := ParseConfig([]byte(`{"session_sticky":{"fanout":{"enabled":false,"window":"2m","threshold":20,"max_accounts":3}}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if c.SessionSticky.Fanout.Enabled {
+		t.Fatal("enabled=false 应被解析")
+	}
+	if c.SessionFanoutWindow != 2*time.Minute || c.SessionSticky.Fanout.Threshold != 20 ||
+		c.SessionSticky.Fanout.MaxAccounts != 3 {
+		t.Fatalf("窗口/阈值/上限解析错误: %+v", c.SessionSticky.Fanout)
+	}
+
+	if _, err := ParseConfig([]byte(`{"session_sticky":{"fanout":{"window":"oops"}}}`)); err == nil {
+		t.Fatal("非法窗口应报错")
+	}
+	// 负值落到「用默认」：session.New 内取 50 / 4，不写死进配置。
+	c, err = ParseConfig([]byte(`{"session_sticky":{"fanout":{"threshold":-1,"max_accounts":-1}}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if c.SessionSticky.Fanout.Threshold != 0 || c.SessionSticky.Fanout.MaxAccounts != 0 {
+		t.Fatalf("负值应归一成 0（用默认）: %+v", c.SessionSticky.Fanout)
+	}
+}

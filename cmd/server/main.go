@@ -180,8 +180,12 @@ func main() {
 			TTL:          cfg.SessionTTL,
 			GCInterval:   cfg.SessionGCInterval,
 			HistoryDepth: cfg.SessionSticky.HistoryDepth,
-			Store:        store,
-			Available:    p.AvailableUIDs,
+			// 多账号粘性并发：窗口内请求量决定同一会话最多同时用几个暖号。
+			Fanout: sessionFanoutOf(cfg),
+			// 在途占用率：并发拣号时挑相对最闲的号（global 档上限更小，不能按绝对数比）。
+			Util:      p.Util,
+			Store:     store,
+			Available: p.AvailableUIDs,
 			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏）；
 			// 裸名走 cn（现状零回归）。闭包内部 resolveModel 剥前缀，再按 realm 过滤。
 			AvailableForModel: realmAwareAvailableForModel(p),
@@ -1056,6 +1060,20 @@ func cacheWarmupPolicyOf(cfg *Config) *upstream.CacheWarmupPolicy {
 	}
 }
 
+// sessionFanoutOf 把 config session_sticky.fanout 节转成 session 运行时配置。
+// 启动装配与面板保存后热更新（Handler.SetSessionFanout）共用这一个入口。
+func sessionFanoutOf(cfg *Config) session.FanoutConfig {
+	if cfg == nil {
+		return session.FanoutConfig{}
+	}
+	return session.FanoutConfig{
+		Enabled:     cfg.SessionSticky.Fanout.Enabled,
+		Window:      cfg.SessionFanoutWindow,
+		Threshold:   cfg.SessionSticky.Fanout.Threshold,
+		MaxAccounts: cfg.SessionSticky.Fanout.MaxAccounts,
+	}
+}
+
 // sysplitPolicyOf 把 config system_split 节转成 sysplit 运行时策略（默认值由
 // sysplit.Policy.Normalized 在装配时补全）。
 func sysplitPolicyOf(cfg *Config) sysplit.Policy {
@@ -1274,6 +1292,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	up.SetSplitWarmupPolicy(splitWarmupPolicyOf(newCfg))
 	if gw != nil {
 		gw.SetSystemSplitPolicy(sysplitPolicyOf(newCfg))
+		// 多账号粘性并发热生效：窗口/阈值/上限改完下一次请求即按新参数开宽，
+		// 旧的窗口计数作废（Router.SetFanout 会清空扩散状态）。
+		gw.SetSessionFanout(sessionFanoutOf(newCfg))
 	}
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
@@ -1389,6 +1410,8 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
 	changed("session_sticky.max_messages", current.SessionSticky.MaxMessages, next.SessionSticky.MaxMessages)
 	changed("session_sticky.system_only", current.SessionSticky.SystemOnly, next.SessionSticky.SystemOnly)
+	// session_sticky.fanout 已改为热生效（saveConfig 里 Handler.SetSessionFanout），
+	// 不再进重启清单。
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)

@@ -2270,6 +2270,10 @@ const CFG_MAP = {
   three_d_enabled: ['features', 'three_d_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
   session_sticky_system_only: ['session_sticky', 'system_only'],
+  session_sticky_fanout_enabled: ['session_sticky', 'fanout', 'enabled'],
+  session_sticky_fanout_window: ['session_sticky', 'fanout', 'window'],
+  session_sticky_fanout_threshold: ['session_sticky', 'fanout', 'threshold'],
+  session_sticky_fanout_max_accounts: ['session_sticky', 'fanout', 'max_accounts'],
   request_client_info: ['logging', 'request_client_info'],
   request_archive_context: ['logging', 'request_archive_context'],
   request_archive_context_max_kb: ['logging', 'request_archive_context_max_kb'],
@@ -2465,7 +2469,7 @@ function collectConfig() {
 const DURATION_RE = /^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/;
 const DURATION_FIELDS = ['soft_rate', 'soft_rate_max', 'breaker_cooldown', 'breaker_cooldown_max',
   'degrade_cooldown', 'degrade_cooldown_max', 'cost_explore_interval', 'balance_window', 'expiring_soon', 'ttl',
-  'keepalive_refresh_window'];
+  'keepalive_refresh_window', 'session_sticky_fanout_window'];
 const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
 function durationBad(name) {
   const el = $('cfgForm').elements[name];

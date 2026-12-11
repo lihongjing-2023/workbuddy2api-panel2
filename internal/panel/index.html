@@ -2324,6 +2324,20 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <div class="switch" style="margin-top:10px"><span class="lb">粘性键只看第一个 system</span>
               <input type="checkbox" name="session_sticky_system_only"></div>
             <div class="hint" style="margin-top:6px">开启后派生会话键只取第一条 system 消息、不再要求首条 user。适用「固定 system + 单条 user」的任务：首条 user 每轮都变时，按 user 派生等于每轮换号、固定前缀缓存全 miss。代价：system 相同的不同会话会共享同一个绑定号；没有 system 的请求仍不派生（退回普通轮换）；显式会话键（conversation_id 等）不受影响。<strong>改动需重启生效</strong></div>
+            <div class="switch" style="margin-top:10px"><span class="lb">高请求量多号并发</span>
+              <input type="checkbox" name="session_sticky_fanout_enabled"></div>
+            <div class="grid2" style="margin-top:6px">
+              <label class="fld"><span class="lb">计数窗口</span>
+                <input name="session_sticky_fanout_window" placeholder="5m">
+                <span class="hint">默认 5m。窗口内请求数决定这个会话最多同时用几个号。</span></label>
+              <label class="fld"><span class="lb">每多一个号所需请求数</span>
+                <input type="number" min="1" step="1" name="session_sticky_fanout_threshold" placeholder="50">
+                <span class="hint">默认 50：窗口内 50 次 → 2 个号，100 次 → 3 个号。</span></label>
+            </div>
+            <label class="fld" style="margin-top:6px"><span class="lb">并发号数上限</span>
+              <input type="number" min="0" step="1" name="session_sticky_fanout_max_accounts" placeholder="4">
+              <span class="hint">默认 4，0 = 默认值。只在该会话并发时才真的摊开：顺序请求在途为 0，仍回到原绑定号，多轮前缀缓存不跳号。</span></label>
+            <div class="hint" style="margin-top:6px">多号并发只对「命中上面 system 拆分前缀、且该模型在拆分预热清单里」的请求生效：这些请求的固定前缀在号池里被预热过，摊到多个号上才不会多付冷前缀的钱；其它请求仍是单号粘性。<strong>保存即热生效</strong></div>
             <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
           </div>
         </div>

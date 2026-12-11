@@ -571,6 +571,28 @@ func (p *Pool) InFlight(uid string) int64 {
 	return e.inFlight.Load()
 }
 
+// Util 返回账号的在途占用率（当前在途 / 生效上限）。供会话「多账号并发扩散」
+// （internal/session）挑相对最闲的号。
+//
+// 为什么不用绝对在途数：上限是分档的（global 域走 max_in_flight_global，通常比
+// cn 小得多），1 个在途在 global 上可能已经 33%、在 cn 上只有 10%；混在一起比较
+// 会把并发往 global 号上赶。返回值：账号不存在 → 1（视为最忙，绝不把扩散引到
+// 已删除的号上）；在途不限 → 0（最闲，优先用）。
+func (p *Pool) Util(uid string) float64 {
+	p.mu.RLock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		p.mu.RUnlock()
+		return 1
+	}
+	limit := p.inFlightLimit(e)
+	p.mu.RUnlock()
+	if limit <= 0 {
+		return 0
+	}
+	return float64(e.inFlight.Load()) / float64(limit)
+}
+
 // RemoveMany 批量剔除账号并只落盘一次；返回实际剔除的 uid。热重载用。
 //
 // 与逐个 Remove 的差别：一次 saveLocked，避免 N 个账号批量消失时写 N 次 state.json。

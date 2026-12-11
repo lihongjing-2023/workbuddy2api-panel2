@@ -220,6 +220,15 @@ func (h *Handler) SetSystemSplitPolicy(p sysplit.Policy) {
 	h.cfg.SystemSplit.SetPolicy(p)
 }
 
+// SetSessionFanout 热更新会话「多账号粘性并发」配置（面板保存即生效，无需重启）。
+// 路由未装配（粘性关闭）时静默忽略——此时本来就没有并发扩散。
+func (h *Handler) SetSessionFanout(c session.FanoutConfig) {
+	if h == nil || h.cfg.Session == nil {
+		return
+	}
+	h.cfg.Session.SetFanout(c)
+}
+
 // ipBlocked 报告入站请求是否命中 security.ip_blacklist（issue #244）。
 func (h *Handler) ipBlocked(r *http.Request) bool {
 	return h.loadLive().IPBlacklist.Blocks(requestClientIP(r))
@@ -1694,9 +1703,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 轮级键 turnKey 与消息形状仍取**拆分前**的原文（见下）——拆分会在末尾追加一条
 	// user 消息，拿它派生轮级键会把「一轮」的聚合主键带偏。
 	preSplitBody := body
+	splitHit := false
 	if sp := h.cfg.SystemSplit; sp != nil {
 		if nb, ok := sp.Split(body, realm, bareModel); ok {
 			body = nb
+			splitHit = true
 		}
 	}
 
@@ -1754,7 +1765,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
 		// 可用性口径判绑定，别名名不在任何账本里。
-		uid, hit, ok := h.cfg.Session.ResolveForModelDetail(bindKey, stickyModel)
+		//
+		// 多号并发（session_sticky.fanout）只对「命中拆分前缀 + 该模型在拆分预热
+		// 清单里」的请求放开：这两条同时成立才说明这段固定前缀在号池里被预热过，
+		// 摊到多个号上不会把自己从 1 份冷前缀变成 N 份。其它请求（普通 conversation_id
+		// 会话、没配拆分预热的部署）一律走单号路径，行为与引入前一致。
+		fanoutAllowed := splitHit && h.cfg.Upstream != nil
+		if fanoutAllowed {
+			p := h.cfg.Upstream.SplitWarmupPolicy()
+			fanoutAllowed = p != nil && p.AppliesTo(realm, bareModel)
+		}
+		uid, hit, ok := h.cfg.Session.ResolveForModelGate(bindKey, stickyModel, fanoutAllowed)
 		switch {
 		case !ok:
 			stickyState = reqlog.StickyUnavailable

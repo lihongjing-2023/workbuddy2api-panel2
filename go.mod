@@ -1,6 +1,6 @@
 module github.com/misakano7545/workbuddy2api-panel
 
-go 1.26.10
+go 1.26.0
 
 require (
 	github.com/andybalholm/brotli v1.2.7

@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,14 +81,64 @@ type Config struct {
 	// 冷却结束可原地复用缓存，而不是重新哈希到一个从未见过的号上（整段前缀 miss）。
 	HistoryDepth int
 
+	// Fanout 多账号粘性并发：同一会话 key 在窗口内请求量达到阈值后，把并发请求
+	// 分摊到多个暖号（MRU 候选 + 按需补充的可用号）；请求量回落则收敛回单号。
+	Fanout FanoutConfig
+
+	// Util 账号当前的在途占用率（0=空闲，1=打满）；nil 视为全部并列（只按 MRU 选）。
+	// 由 pool.Util 提供：绝对在途数会把 global 档（上限更小）和 cn 档混在一起比较。
+	Util func(uid string) float64
+}
+
+// FanoutConfig 多账号粘性并发（session_sticky.fanout）。
+//
+// 解决的场景：固定 system 前缀已被预热到多个账号上（cache_warmup），但会话粘性
+// 把同一前缀的所有请求钉在一个号上——请求一多，这个号就是在途占满、其余号闲置。
+// 开启后按「窗口内请求量」决定这个会话最多同时用几个号：
+//
+//	宽度 = 1 + 窗口内请求数 / Threshold（封顶 MaxAccounts）
+//
+// 50 次/5min → 2 个号，100 次 → 3 个号，低于阈值 → 1 个号。
+//
+// 关键取舍：只有**并发**请求才真的摊开。选号按「在途占用率最低」挑，顺序请求
+// （上一个已返回、在途为 0）时负载并列，仍回到 MRU 首位——多轮上下文的前缀缓存
+// 不会因为开了这个功能而每轮换号。
+type FanoutConfig struct {
+	// Enabled 总开关；false = 完全走单号路径（与引入前逐字一致）。
+	Enabled bool
+	// Window 计数窗口；<=0 取 5m。
+	Window time.Duration
+	// Threshold 每多开一个号所需的窗口内请求数；<=0 取 50。
+	Threshold int
+	// MaxAccounts 宽度上限；<=0 取 4（不是「不限」——限死才能防止单会话吃穿号池）。
+	MaxAccounts int
+}
+
+// 并发扩散默认值。
+const (
+	DefaultFanoutWindow      = 5 * time.Minute
+	DefaultFanoutThreshold   = 50
+	DefaultFanoutMaxAccounts = 4
+)
+
+// fanState 一个会话 key 的并发扩散状态（与 entry 分离：entry 参与 MRU/降级/镜像，
+// 扩散状态纯内存、可随时丢弃，重启后按请求量重新长出来）。
+type fanState struct {
+	winStart time.Time
+	count    int
+	// accounts 上一次扩散出来的、不属于 MRU 的号（窗口内复用，避免每轮重新挑）。
+	accounts []string
+	lastUsed time.Time
 }
 
 // Router 会话粘性路由器。
 type Router struct {
 	mu      sync.RWMutex
 	entries map[string]entry
-	cfg     Config
-	stop    chan struct{}
+	// fan 并发扩散状态（见 fanState）；与 entries 同锁、同 TTL 清理。
+	fan  map[string]*fanState
+	cfg  Config
+	stop chan struct{}
 }
 
 // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
@@ -105,7 +156,51 @@ func New(cfg Config) *Router {
 	if cfg.HistoryDepth <= 0 {
 		cfg.HistoryDepth = DefaultHistoryDepth
 	}
-	return &Router{entries: map[string]entry{}, cfg: cfg}
+	if cfg.Fanout.Window <= 0 || cfg.Fanout.Threshold <= 0 || cfg.Fanout.MaxAccounts <= 0 {
+		cfg.Fanout = normalizeFanout(cfg.Fanout)
+	}
+	return &Router{entries: map[string]entry{}, fan: map[string]*fanState{}, cfg: cfg}
+}
+
+// normalizeFanout 补全并发扩散默认值（New 与 SetFanout 共用，保证运行期热改与
+// 启动装配同口径）。
+func normalizeFanout(c FanoutConfig) FanoutConfig {
+	if c.Window <= 0 {
+		c.Window = DefaultFanoutWindow
+	}
+	if c.Threshold <= 0 {
+		c.Threshold = DefaultFanoutThreshold
+	}
+	if c.MaxAccounts <= 0 {
+		c.MaxAccounts = DefaultFanoutMaxAccounts
+	}
+	return c
+}
+
+// SetFanout 热更新并发扩散配置（面板保存即生效，无需重启）。
+//
+// 旧的窗口计数在新窗口/新阈值下没有可比性（同一个 50 次，阈值从 50 改成 10 就是
+// 完全不同的宽度），所以直接清空扩散状态、按新配置从零开始计数。绑定（entries）
+// 不动：热改并发参数不该影响会话已经粘在哪个号上。
+func (r *Router) SetFanout(c FanoutConfig) {
+	if r == nil {
+		return
+	}
+	c = normalizeFanout(c)
+	r.mu.Lock()
+	r.cfg.Fanout = c
+	r.fan = map[string]*fanState{}
+	r.mu.Unlock()
+}
+
+// Fanout 返回当前并发扩散配置快照（观测/面板回显用）。
+func (r *Router) Fanout() FanoutConfig {
+	if r == nil {
+		return FanoutConfig{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cfg.Fanout
 }
 
 // DefaultHistoryDepth 每个会话默认保留的候选账号数（MRU 列表长度）。
@@ -203,8 +298,31 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 // 面板「运行日志 → 粘性会话」靠它回答「本次请求粘性成功了吗」——只拿到 uid 分不清
 // 「粘住了」与「又换了一个号」，而这两者对上游前缀缓存命中率的含义完全不同。
 func (r *Router) ResolveForModelDetail(key, model string) (uid string, hit bool, ok bool) {
+	return r.resolveForModel(key, model, true)
+}
+
+// ResolveForModelGate 同 ResolveForModelDetail，但由调用方逐请求决定是否允许并发扩散。
+//
+// 为什么需要逐请求的门：多号并发只在「这段固定前缀已经在号池里被预热过」时才划算
+// （否则摊到冷号上等于把自己从 1 份冷前缀变成 N 份）。handler 只有命中
+// system_split 拆分前缀、且该模型在拆分预热清单里时才传 allowFanout=true；
+// false 时即便 session_sticky.fanout.enabled=true 也完全走单号路径。
+func (r *Router) ResolveForModelGate(key, model string, allowFanout bool) (uid string, hit bool, ok bool) {
+	return r.resolveForModel(key, model, allowFanout)
+}
+
+func (r *Router) resolveForModel(key, model string, allowFanout bool) (uid string, hit bool, ok bool) {
 	now := time.Now()
 	available := r.availableSet(model)
+
+	// ── 并发扩散（可选）：请求量高的会话把并发摊到多个暖号 ──
+	// handled=false（未达阈值 / 尚无绑定 / 本请求不允许扩散）时继续走下面的单号路径，
+	// 行为零变化。
+	if allowFanout && r.cfg.Fanout.Enabled {
+		if u, h, handled := r.resolveFanout(key, model, available, now); handled {
+			return u, h, u != ""
+		}
+	}
 
 	// ── Fast path: RLock 快查 ──────────────────────────────
 	r.mu.RLock()
@@ -288,6 +406,145 @@ func (r *Router) ResolveForModelDetail(key, model string) (uid string, hit bool,
 	r.entries[key] = entry{uids: next, lastActive: now}
 	r.cfg.Store.SetBind(key, picked, r.cfg.TTL)
 	return picked, false, true
+}
+
+// resolveFanout 高请求量会话的多账号并发扩散（见 FanoutConfig）。
+//
+// 返回 handled=false 表示本次不扩散：窗口计数未达阈值、或该会话还没有绑定
+// （首次分配交给单号路径），调用方继续走原本的逻辑。handled=true 时 uid 是本次
+// 应使用的账号（空串 = 此刻无可用号，与单号路径的 ok=false 同义），hit 表示该账号
+// 是否本来就是这条会话的绑定号（不是 → 本次是扩散出去的新号）。
+//
+// 每次进入都计数（一次请求算一次），窗口是固定窗口：到点归零、宽度随之收敛回 1，
+// 并把上一轮扩散出来的号清掉——「请求少就少量号」。
+func (r *Router) resolveFanout(key, model string, available map[string]bool, now time.Time) (uid string, hit, handled bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	fs := r.fan[key]
+	if fs == nil {
+		fs = &fanState{winStart: now}
+		r.fan[key] = fs
+	}
+	if now.Sub(fs.winStart) > r.cfg.Fanout.Window {
+		fs.winStart = now
+		fs.count = 0
+		fs.accounts = nil
+	}
+	fs.count++
+	fs.lastUsed = now
+	width := 1 + fs.count/r.cfg.Fanout.Threshold
+	if max := r.cfg.Fanout.MaxAccounts; max > 0 && width > max {
+		width = max
+	}
+	if width <= 1 {
+		// 请求量在阈值内：收敛回单号，扩散出去的号不再参与本会话。
+		fs.accounts = nil
+		return "", false, false
+	}
+
+	e, found := r.entries[key]
+	if !found || expired(e, now, r.cfg.TTL) {
+		// 还没有绑定（或已过期）：首次分配必须走单号路径，那里才建 entry。
+		return "", false, false
+	}
+
+	// 候选 = MRU 暖号里此刻可用的 + 上一轮扩散出来的号（仍在用就沿用，
+	// 避免每轮按负载重新挑一批，把暖号换成一堆只见过一次前缀的冷号）。
+	cands := make([]string, 0, width)
+	seen := make(map[string]bool, width)
+	for _, u := range e.uids {
+		if available[u] && !seen[u] {
+			cands = append(cands, u)
+			seen[u] = true
+		}
+	}
+	for _, u := range fs.accounts {
+		if len(cands) >= width {
+			break
+		}
+		if available[u] && !seen[u] {
+			cands = append(cands, u)
+			seen[u] = true
+		}
+	}
+	// 暖号不够宽（新会话 / HistoryDepth 小于宽度）：从可用池补足。
+	if len(cands) < width {
+		cands = append(cands, r.leastLoadedExtras(key, model, len(cands), width, seen)...)
+	}
+	if len(cands) == 0 {
+		return "", false, true // 池里没有可用号：与单号路径的 ok=false 同义
+	}
+
+	// 记下不属于 MRU 的扩散号，窗口内复用。
+	extra := make([]string, 0, len(cands))
+	for _, u := range cands {
+		if !e.has(u) {
+			extra = append(extra, u)
+		}
+	}
+	fs.accounts = extra
+
+	// 按相对最闲挑：顺序请求（全部在途 0）时并列 → 回到 MRU 首位，前缀缓存不跳号；
+	// 只有真并发（首位在途更高）时才摊到后面的号上。
+	pick := cands[0]
+	best := r.utilOf(pick)
+	for _, u := range cands[1:] {
+		if v := r.utilOf(u); v < best {
+			pick, best = u, v
+		}
+	}
+	if now.After(e.lastActive) {
+		e.lastActive = now
+		r.entries[key] = e
+	}
+	return pick, e.has(pick), true
+}
+
+// leastLoadedExtras 从可用池补足并发宽度：按「在途占用率最低 → 会话哈希」排序后取。
+//
+// 为什么不能按 availableSlice 的顺序取：那是按 uid 排序的，所有会话的扩散都会堆
+// 到同一批低 uid 号上，等于把新的热点造出来。哈希项只用于负载并列时把不同会话
+// 散到不同号上（同一会话每轮的候选集仍然稳定）。
+func (r *Router) leastLoadedExtras(key, model string, have, width int, seen map[string]bool) []string {
+	pool := r.availableSlice(model)
+	if len(pool) == 0 {
+		return nil
+	}
+	type cand struct {
+		uid  string
+		util float64
+		tie  int
+	}
+	list := make([]cand, 0, len(pool))
+	for _, u := range pool {
+		if seen[u] {
+			continue
+		}
+		list = append(list, cand{uid: u, util: r.utilOf(u), tie: hashIndex(key+"\x00"+u, 1<<20)})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].util != list[j].util {
+			return list[i].util < list[j].util
+		}
+		return list[i].tie < list[j].tie
+	})
+	out := make([]string, 0, width-have)
+	for _, c := range list {
+		if have+len(out) >= width {
+			break
+		}
+		out = append(out, c.uid)
+	}
+	return out
+}
+
+// utilOf 账号在途占用率；未注入时一律 0（全部并列 → 只按 MRU 选）。
+func (r *Router) utilOf(uid string) float64 {
+	if r.cfg.Util == nil {
+		return 0
+	}
+	return r.cfg.Util(uid)
 }
 
 // promote 把 uid 移到列表首位（MRU 语义），其余顺序保持不变。
@@ -448,6 +705,9 @@ func (r *Router) Unbind(key string) bool {
 	if found {
 		delete(r.entries, key)
 	}
+	// 扩散状态跟着绑定一起清：绑定本身已无意义，再保留「这个会话该用哪几个号」
+	// 只会让下一次首次分配带着一批来历不明的候选。
+	delete(r.fan, key)
 	r.mu.Unlock()
 	if found {
 		r.cfg.Store.DelBind(key)
@@ -473,6 +733,14 @@ func (r *Router) gcOnce(now time.Time) int {
 	}
 	for _, key := range expiredKeys {
 		delete(r.entries, key)
+		delete(r.fan, key)
+	}
+	// 扩散状态单独按 lastUsed 过期：binding 已消失的 key 上面已随 entry 清掉，
+	// 这里兜住「entry 仍在、但扩散窗口早就停了」的情况（窗口内计数没有意义了）。
+	for key, fs := range r.fan {
+		if now.Sub(fs.lastUsed) > r.cfg.TTL {
+			delete(r.fan, key)
+		}
 	}
 	r.mu.Unlock()
 	for _, key := range expiredKeys {

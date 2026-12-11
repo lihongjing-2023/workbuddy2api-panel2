@@ -84,6 +84,13 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.SessionSticky.HistoryDepth != 3 || c.SessionSticky.MaxMessages != 0 {
 		t.Errorf("session_sticky 示例应为 history_depth=3 / max_messages=0: %+v", c.SessionSticky)
 	}
+	// session_sticky.fanout：并发扩散的三个数字都在示例里，否则用户不知道
+	// 「多少请求开几个号」是可调的。
+	if !c.SessionSticky.Fanout.Enabled || c.SessionSticky.Fanout.Window != "5m" ||
+		c.SessionSticky.Fanout.Threshold != 50 || c.SessionSticky.Fanout.MaxAccounts != 4 {
+		t.Errorf("session_sticky.fanout 示例应为 enabled=true / window=5m / threshold=50 / max_accounts=4: %+v",
+			c.SessionSticky.Fanout)
+	}
 	// conn_pool_*（PR #324）与 quota_scan_*（PR #327）：都是新增对外旋钮，
 	// 一个改连接层身份隔离，一个是真计费的主动扫描，示例里必须看得见默认值。
 	if c.Upstream.ConnPoolPerCredential == nil || !*c.Upstream.ConnPoolPerCredential {
