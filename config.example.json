@@ -140,12 +140,13 @@
     "ip_blacklist": []
   },
   "thinking": {
-    "_comment": "网关思考档位策略。enabled=false 完全不碰档位；client_priority=true 客户端优先：客户端传了档位就照单全收（含关闭思考），只在缺档时补 default_effort；false 网关优先，按 override_scope 改写客户端档位（level=只改档位、尊重客户端关闭思考；all=连关闭也改写为开启）。default_effort 缺省 high：max 取模型支持的最高档，但思考与正文共用一份输出额度，max 会把预算烧在思考上、正文只剩半句（实测 max 正文 1906 token vs high 3236 token），只有确实要最深推理时才改回 max。也可写 xhigh/medium/low/minimal（模型不支持时落到不高于它的最高支持档）。model_defaults 按模型覆盖目标档：\"cn:xxx\"/\"global:xxx\" 精确到域，裸名两域共用；\"inherit\" 表示不覆盖。面板「模型与档位」页每行的「网关档位」下拉直接写本表（域精确键），配置页仅保留总开关与优先级三选一；保存后热生效。",
+    "_comment": "网关思考档位策略。enabled=false 完全不碰档位；client_priority=true 客户端优先：客户端传了档位就照单全收（含关闭思考），只在缺档时补 default_effort；false 网关优先，按 override_scope 改写客户端档位（level=只改档位、尊重客户端关闭思考；all=连关闭也改写为开启）。default_effort 缺省 high：max 取模型支持的最高档，但思考与正文共用一份输出额度，max 会把预算烧在思考上、正文只剩半句（实测 max 正文 1906 token vs high 3236 token），只有确实要最深推理时才改回 max。也可写 xhigh/medium/low/minimal（模型不支持时落到不高于它的最高支持档）；no_think/off 只能按模型覆盖，不能当全局默认。model_defaults 按模型覆盖目标档：\"cn:xxx\"/\"global:xxx\" 精确到域，裸名两域共用；\"inherit\" 表示不覆盖；值 no_think = 该模型网关侧固定关思考。no_think_models 手动维护「只认私有值 no_think 的模型」清单（语法同 model_defaults 的键），例如 cn:hy4flash-free / cn:hy4flash：实测这类模型只认 reasoning_effort（snake）取字符串 \"no_think\"，off/none/thinking.type=disabled 都不生效（仍返回 240 思考 token），而 deepseek 等模型收到 no_think 会直接 400 model_param_invalid。清单有两个作用：① 面板「网关档位」下拉是否出现 no_think 选项；② 出站时把「关闭思考」按实际出站模型翻译成它认的形态——客户端按 deepseek 口径发的 off/disabled 经模型映射落到 hy4 时会被换成 no_think，反之 no_think 落到 deepseek 会换成 off（见 internal/upstream/effort_policy.go 的实测对照表）。因此映射链里凡是会接住「关闭思考」请求的模型都要列进来。面板「模型与档位」页每行的「网关档位」下拉直接写 model_defaults（域精确键），配置页可维护 no_think_models 清单；保存后热生效。",
     "enabled": true,
     "default_effort": "high",
     "client_priority": true,
     "override_scope": "level",
-    "model_defaults": {}
+    "model_defaults": {},
+    "no_think_models": ["cn:hy4flash-free", "cn:hy4flash"]
   },
   "prompt": {
     "mode": "passthrough",

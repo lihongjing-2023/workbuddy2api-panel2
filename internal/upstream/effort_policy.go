@@ -15,6 +15,12 @@
 // 目标档也可以是 off（面板「网关档位」下拉里与 supportedEfforts 一起原样列出，
 // 仅 canDisableThinking 的模型才有）：表示该模型在网关侧固定关闭思考。客户端
 // 显式发档位且非 all 作用域时仍保留客户端档位（off 改开关，不越权覆盖 level 的约定）。
+//
+// 另有一个按模型手工维护的隐藏关思考档 no_think（见 thinking.no_think_models）：
+// hy4 系列只认 reasoning_effort 字段（snake）取私有值 "no_think"，不认 off/none/
+// thinking.type=disabled，也不认顶层 no_think 布尔字段与 camel 写法。它是请求开关
+// 不是可枚举档位，不进 effortRank、不参与降级；清单决定的是面板里是否给该模型
+// 显示这个选项，以及出站时把「关闭思考」翻译成哪种形态（见 translateThinkingOff）。
 package upstream
 
 import (
@@ -30,6 +36,10 @@ const (
 	// EffortOff 目标档为「关闭思考」：与 supportedEfforts 同列的下拉选项之一，
 	// 由网关在允许改写的时机写成 thinking.type=disabled（并删掉档位字段）。
 	EffortOff = "off"
+	// EffortNoThink 目标档为「隐藏 no_think 开关」：供手动维护在
+	// thinking.no_think_models 里的模型选用，网关写 reasoning_effort="no_think"。
+	// 它是请求体开关而不是可枚举的思考档位，因此不进 effortRank、不参与降级。
+	EffortNoThink = "no_think"
 )
 
 // isOffEffort 档位字段里表达「关闭思考」的写法（与 effortValueOff 同口径）。
@@ -57,8 +67,13 @@ type EffortPolicy struct {
 	ClientPriority bool   `json:"client_priority"`
 	OverrideScope  string `json:"override_scope"`
 	// ModelDefaults 按模型覆盖默认档：键 "realm:model"（精确到域）或裸 "model"
-	// （两域共用），值 "max"/"high"/…；空或 "inherit" 表示不覆盖（解析时已剔除）。
+	// （两域共用），值 "max"/"high"/…、"off" 或 "no_think"；空或 "inherit" 表示
+	// 不覆盖（解析时已剔除）。
 	ModelDefaults map[string]string `json:"model_defaults,omitempty"`
+	// NoThinkModels 手动维护清单：支持隐藏 no_think 开关的模型（"realm:model"
+	// 精确到域 / 裸 "model" 两域共用）。只决定面板「网关档位」下拉是否出现
+	// no_think 选项；真正注入仍以 ModelDefaults 的目标档为准。
+	NoThinkModels []string `json:"no_think_models,omitempty"`
 }
 
 // Normalized 返回规范化副本（默认值补全 + 键值小写去空白）。
@@ -89,7 +104,43 @@ func (p EffortPolicy) Normalized() EffortPolicy {
 		out[key] = val
 	}
 	p.ModelDefaults = out
+	p.NoThinkModels = normalizeRealmModelList(p.NoThinkModels)
 	return p
+}
+
+// normalizeRealmModelList 归一化 "realm:model" / 裸 "model" 清单：小写去空白、去重、
+// 丢空项。与 DefaultEffortFor 的查表口径一致（裸名两域共用、精确键优先）。
+func normalizeRealmModelList(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NoThinkSupported 报告该模型是否在手动维护的 no_think 隐藏开关清单里。
+// 入参可带 realm 前缀（cn:/global:）；精确键优先，裸名两域共用。
+func (p EffortPolicy) NoThinkSupported(realm, model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	if model == "" {
+		return false
+	}
+	full := realmKey(realm) + ":" + model
+	for _, entry := range p.NoThinkModels {
+		if entry == full || entry == model {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultEffortFor 返回该模型应使用的网关目标档：先查 "realm:model"，再查裸
@@ -109,10 +160,15 @@ func (p EffortPolicy) DefaultEffortFor(realm, model string) string {
 	return p.DefaultEffort
 }
 
-// IsEffortLevel 报告 s 是否是可声明的思考档位（off 也算：它是「关闭」表达，
-// config 侧单独拒绝，其它场景用于区分档位与任意字符串）。
+// IsEffortLevel 报告 s 是否是可声明的思考档位 / 关闭表达（off、no_think 也算：
+// 它们是「关闭」表达，config 侧对全局 default_effort 单独拒绝，其它场景用于
+// 区分档位与任意字符串）。no_think 不进 effortRank，不参与任何降级排序。
 func IsEffortLevel(s string) bool {
-	_, ok := effortRank[strings.ToLower(strings.TrimSpace(s))]
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == EffortNoThink {
+		return true
+	}
+	_, ok := effortRank[s]
 	return ok
 }
 
@@ -124,6 +180,11 @@ func IsEffortLevel(s string) bool {
 //   - 无法识别的愿望档 / 空支持列表 → ""（调用方不改写）。
 func ResolveGatewayEffort(want string, supported []string) string {
 	want = strings.ToLower(strings.TrimSpace(want))
+	// no_think 是隐藏开关而不是可降级档位：与 off 一样不依赖 supported 列表，
+	// 也不参与下面的就近降级（它根本不在 effortRank 里）。
+	if want == EffortNoThink {
+		return EffortNoThink
+	}
 	if isOffEffort(want) {
 		return EffortOff
 	}
@@ -190,6 +251,9 @@ func applyEffortPolicy(obj map[string]any, model string, supported []string, pol
 	if target == "" {
 		return ""
 	}
+	if target == EffortNoThink {
+		return applyNoThinkTarget(obj, model, policy)
+	}
 	// 「关闭思考」在两种写法里都算客户端显式意图：档位 off/none/disabled，
 	// 或 thinking.type=disabled。作用域 level / 客户端优先时一律尊重。
 	if effortValueOff(obj) || thinkingDisabled(obj) {
@@ -237,6 +301,106 @@ func applyEffortPolicy(obj map[string]any, model string, supported []string, pol
 	stripEffort(obj)
 	obj[key] = target
 	return target
+}
+
+// applyNoThinkTarget 目标 no_think：把请求写成隐藏开关形态（reasoning_effort="no_think"），
+// 返回目标档。
+//
+// 改写时机对齐 off，但「客户端显式关闭」不算需要尊重的冲突——它本来就是关思考，
+// 只是表达形态是通用的 off/disabled，网关把它翻译成该模型认的 no_think。
+// 客户端发了正档且 client_priority 时保留客户端（与 off 的 level 约定一致）；
+// 缺档时照补（补的是缺失值，不覆盖意图）。
+func applyNoThinkTarget(obj map[string]any, model string, policy *EffortPolicy) string {
+	if effortValueOff(obj) || thinkingDisabled(obj) {
+		enableNoThink(obj)
+		return EffortNoThink
+	}
+	if key, _ := effortField(obj); key != "" && policy.ClientPriority {
+		return ""
+	}
+	enableNoThink(obj)
+	log.Printf("thinking policy: 目标 no_think（隐藏开关）关闭思考 model=%s", model)
+	return EffortNoThink
+}
+
+// enableNoThink 把请求体写成 hy4 系列唯一认的关闭形态：reasoning_effort（snake）
+// = "no_think"，并删掉一切会被上游当成「开着思考」或干扰判定的残留字段。
+//
+// 2026-12-11 实测（上游 WorkBuddy 网关，各 3 次重复，completion_thinking_tokens）：
+//
+//	hy4flash-free / hy4flash：
+//	  reasoning_effort="no_think"              → 0/0/0   关闭成功
+//	  reasoning_effort="no_think" + thinking   → 0/0/0   （enabled/disabled 都不影响）
+//	  顶层 no_think=true（布尔字段）             → 240     无效（半成品写的就是这个）
+//	  reasoningEffort（camel）="no_think"       → 149     无效（上游只读 snake）
+//	  reasoning_effort="off" / "none"          → 仍有思考 无效
+//	  thinking.type="disabled"                 → 仍有思考 无效
+//	deepseek-v4.1-flash：
+//	  off / none / thinking.type=disabled      → 0/0/0   关闭成功
+//	  reasoning_effort="no_think"              → HTTP 400 model_param_invalid
+//
+// 因此：snake 字段必须写、camel 必须删（残留 high 会被上游当生效档）、顶层 no_think
+// 布尔必须删（无效且可能被上游按未知字段处理）、thinking 一并删掉（hy4 不看它，
+// 留着只会在多轮/降级链里误导后续管线）。放在 injectThinking 之前调用。
+func enableNoThink(obj map[string]any) {
+	stripEffort(obj)
+	delete(obj, "no_think")
+	delete(obj, "thinking")
+	obj["reasoning_effort"] = EffortNoThink
+}
+
+// translateThinkingOff 按**本次实际出站的模型**把「关闭思考」翻译成该模型认的形态。
+//
+// 这是模型映射链能真正关掉思考的那一环：客户端按 deepseek 的口径发 off /
+// thinking.type=disabled，映射后出站的却是 hy4flash-free —— hy4 不认这两种写法
+// （实测仍返回 240 思考 token），若不翻译，客户端「关闭思考」在映射目标上静默失效。
+// 反向同理会 400：deepseek 不认 no_think（model_param_invalid）。
+//
+// 形态对照见 enableNoThink 的实测表。两条规则：
+//   - 出站模型在 no_think_models 清单内 + 客户端表达了关闭（off/none/disabled 或
+//     thinking.type=disabled）→ 改写成 reasoning_effort="no_think"；
+//   - 出站模型不在清单内 + 客户端发的是 no_think → 改写成 off，交给既有管线
+//     （deepseek 由 injectThinking 落成 thinking.type=disabled）。
+//
+// 不碰的情形（都不猜）：客户端没发任何关闭意图、发了正档（尊重客户端档位）。
+//
+// 独立于 policy.Enabled：这不是「档位策略」而是协议兼容——客户端明确说了要关，
+// 网关只是换成该模型听得懂的说法。清单为空时整段零改动（行为与没有该功能一致）。
+// 返回是否改写。
+func translateThinkingOff(obj map[string]any, model string, policy *EffortPolicy, realm string) bool {
+	if policy == nil || model == "" {
+		return false
+	}
+	_, bare := SplitRealmPrefix(model)
+	inList := policy.NoThinkSupported(realm, bare)
+	if inList {
+		if !effortValueOff(obj) && !thinkingDisabled(obj) && !effortValueNoThink(obj) {
+			return false
+		}
+		enableNoThink(obj)
+		log.Printf("thinking: 关闭思考翻译为 %s model=%s（该模型不认 off/thinking.disabled）", EffortNoThink, model)
+		return true
+	}
+	// 清单外模型收到 no_think：上游会 400 model_param_invalid（实测 deepseek）。
+	// 转成通用 off，由 injectThinking / normalizeReasoningEffort 按各模型口径落地。
+	if effortValueNoThink(obj) {
+		stripEffort(obj)
+		obj["reasoning_effort"] = EffortOff
+		log.Printf("thinking: no_think 翻译为 off model=%s（该模型不认 no_think，上游会 400）", model)
+		return true
+	}
+	return false
+}
+
+// effortValueNoThink 档位字段是否就是私有值 no_think（snake/camel 都算：
+// camel 形态上游同样不生效，但**仍会被上游当非法档位**，故也要识别）。
+func effortValueNoThink(obj map[string]any) bool {
+	for _, k := range []string{"reasoning_effort", "reasoningEffort"} {
+		if v, ok := obj[k].(string); ok && strings.EqualFold(strings.TrimSpace(v), EffortNoThink) {
+			return true
+		}
+	}
+	return false
 }
 
 // disableThinking 把请求体写成「关闭思考」形态：删掉档位字段（snake/camel 双删），

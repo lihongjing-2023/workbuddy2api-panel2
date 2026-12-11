@@ -2285,6 +2285,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                   网关优先 · 档位与开关一起覆盖：连客户端「关闭思考」也改写成开启 + 「网关档位」</label>
               </div>
               <span class="hint">逐模型的目标档在「模型与档位」页每行的「网关档位」列（选项即该模型「支持的思考档位」原样，可关思考的模型另有 off），未单独配置时用上面的「默认网关档位」；模型不支持所选档时落到不高于它的最高支持档</span></label>
+            <label class="fld"><span class="lb">no_think 隐藏开关模型</span>
+              <input name="thinking_no_think_models" placeholder="cn:hy4flash-free, cn:hy4flash">
+              <span class="hint">手动维护「只认私有值 no_think 的模型」清单（逗号/空白分隔；裸名两域生效，cn: / global: 只在该域），例如 cn:hy4flash-free、cn:hy4flash。实测这类模型只认 reasoning_effort 取字符串 "no_think"，off/none/thinking.type=disabled 都不生效（仍返回 240 思考 token），而 deepseek 收到 no_think 会直接 400。清单有两个作用：① 这些模型在「模型与档位」页「网关档位」列出现 no_think 选项；② 出站时把「关闭思考」按实际出站模型翻译成它认的形态——客户端按 deepseek 口径发的 off/disabled 经模型映射落到 hy4 时会换成 no_think，反之 no_think 落到 deepseek 会换成 off。映射链里凡是会接住关闭思考请求的模型都要列进来。保存即热生效</span></label>
           </div>
         </div>
 

@@ -67,6 +67,10 @@ type Snapshot struct {
 	ThinkingClientPriority bool
 	ThinkingOverrideScope  string
 	ThinkingModelDefaults  map[string]string
+	// ThinkingNoThinkModels 手动维护的支持隐藏 no_think 开关的模型清单
+	// （config thinking.no_think_models，已归一化）。面板据此给这些模型的
+	// 「网关档位」下拉追加 no_think 选项；出站改写仍由 up.EffortPolicy 负责。
+	ThinkingNoThinkModels []string
 	// IPBlacklist 入站 IP 黑名单（config security.ip_blacklist，issue #244）。
 	// 已归一化为前缀列表；零值 = 不拦。
 	IPBlacklist IPBlacklist

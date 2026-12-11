@@ -5,7 +5,8 @@
 //
 // 只提交 thinking.model_defaults 一个键：main.saveConfig 对嵌套对象做深合并，
 // thinking 的兄弟键（enabled / default_effort / client_priority / override_scope）
-// 保持用户原样。档位只增改不删；值可以是具体档位或 off（该模型固定关闭思考）。
+// 保持用户原样。档位只增改不删；值可以是具体档位、off（固定关闭思考）或
+// no_think（走隐藏开关关思考，仅清单内模型在面板可见该选项）。
 package panel
 
 import (
@@ -21,8 +22,9 @@ import (
 //
 // 请求：POST /panel/api/model_effort  {"id":"cn:glm-5.2","effort":"high"}
 // id 必须带域前缀（面板展示 id 即调用值）；effort 取 max/minimal/low/medium/high/
-// xhigh/off。off 表示该模型网关侧固定关闭思考（面板只给 canDisableThinking 的
-// 模型列出该选项；scope=level 下客户端显式档位仍优先，见 ensureEffortPolicy）。
+// xhigh/off/no_think。off 表示该模型网关侧固定关闭思考（面板只给 canDisableThinking
+// 的模型列出该选项；scope=level 下客户端显式档位仍优先）；no_think 走私有开关，
+// 只给 thinking.no_think_models 清单内的模型列出（出站写 reasoning_effort="no_think"）。
 func (p *Panel) setModelEffort(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.LoadConfig == nil || p.cfg.SaveConfig == nil {
 		writeErr(w, http.StatusNotImplemented, "config api not available")
@@ -48,7 +50,7 @@ func (p *Panel) setModelEffort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !upstream.IsEffortLevel(effort) {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("effort %q 不是合法档位（max/xhigh/high/medium/low/minimal/off）", req.Effort))
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("effort %q 不是合法档位（max/xhigh/high/medium/low/minimal/off/no_think）", req.Effort))
 		return
 	}
 

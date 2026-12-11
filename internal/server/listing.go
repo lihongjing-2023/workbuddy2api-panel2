@@ -32,8 +32,8 @@ func (h *Handler) declareReasoning(entry map[string]any, realm, bare string, sup
 	}
 	if policy := h.effortPolicy(); policy != nil && policy.Enabled {
 		target := upstream.ResolveGatewayEffort(policy.DefaultEffortFor(realm, bare), supported)
-		if target == reasoningOffEffort {
-			// 网关默认关思考：别把 off 写进「默认档」（它不是一个可发送的档位），
+		if target == reasoningOffEffort || target == upstream.EffortNoThink {
+			// 网关默认关思考：off / no_think 都不是可发送的思考档位，别写进「默认档」。
 			// 客户端不填档位即可，网关会关掉；填了档位则按客户端优先生效。
 			delete(entry, "reasoning_default_effort")
 		} else if target != "" {

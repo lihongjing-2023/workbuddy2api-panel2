@@ -1167,6 +1167,55 @@ func TestThinkingNormalize(t *testing.T) {
 	}
 }
 
+func TestThinkingNoThinkModelsNormalize(t *testing.T) {
+	// no_think 只能按模型覆盖；清单归一化（小写/去重/丢空）后供面板下拉使用。
+	c, err := ParseConfig([]byte(`{"thinking":{"model_defaults":{"cn:hy4flash-free":"no_think"},` +
+		`"no_think_models":[" CN:Hy4Flash-Free ","hy4flash"," CN:HY4FLASH-FREE ",""]}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := c.Thinking.ModelDefaults["cn:hy4flash-free"]; got != "no_think" {
+		t.Errorf("model_defaults no_think=%q", got)
+	}
+	if got := c.Thinking.NoThinkModels; len(got) != 2 || got[0] != "cn:hy4flash-free" || got[1] != "hy4flash" {
+		t.Errorf("no_think_models=%v（应小写去重丢空）", got)
+	}
+	// 全局 default_effort 不接受 no_think：那是隐藏开关，不是所有模型都认。
+	for _, raw := range []string{
+		`{"thinking":{"default_effort":"no_think"}}`,
+		`{"thinking":{"default_effort":"off"}}`,
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Errorf("%s should be rejected", raw)
+		}
+	}
+}
+
+// TestThinkingNoThinkRequiresListedModel model_defaults 写 no_think 的模型必须在
+// no_think_models 清单内：清单外模型收到 no_think 会被上游 400（实测 deepseek
+// model_param_invalid），出站翻译层只能降级成通用 off——那既与操作员「固定关思考」
+// 的意图不符，也多半因为该模型压根关不掉而静默失效。配置期直接拒绝。
+func TestThinkingNoThinkRequiresListedModel(t *testing.T) {
+	for _, raw := range []string{
+		`{"thinking":{"model_defaults":{"cn:deepseek-v4.1-flash":"no_think"}}}`,
+		`{"thinking":{"model_defaults":{"cn:hy4flash":"no_think"},"no_think_models":["cn:hy4flash-free"]}}`,
+		`{"thinking":{"model_defaults":{"global:hy4flash-free":"no_think"},"no_think_models":["cn:hy4flash-free"]}}`,
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Errorf("%s should be rejected（模型不在清单内）", raw)
+		}
+	}
+	// 清单覆盖得到的形式都放行：精确键同域、清单写裸名（两域共用）时带域键也算。
+	for _, raw := range []string{
+		`{"thinking":{"model_defaults":{"cn:hy4flash-free":"no_think"},"no_think_models":["cn:hy4flash-free"]}}`,
+		`{"thinking":{"model_defaults":{"global:hy4flash-free":"no_think"},"no_think_models":["hy4flash-free"]}}`,
+	} {
+		if _, err := ParseConfig([]byte(raw)); err != nil {
+			t.Errorf("%s should be accepted: %v", raw, err)
+		}
+	}
+}
+
 func TestThinkingEnvOverride(t *testing.T) {
 	t.Setenv("WB2A_THINKING_ENABLED", "false")
 	t.Setenv("WB2A_THINKING_DEFAULT_EFFORT", "xhigh")

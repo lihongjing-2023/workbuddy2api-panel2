@@ -37,6 +37,9 @@ const html = m => ctx.mdRowHtml(Object.assign({}, base, m), null);
 const sel = html({ gateway_effort: 'xhigh', gateway_policy_enabled: true });
 const offSel = html({ gateway_effort: 'off', gateway_policy_enabled: true });
 const fixed = html({ supported_efforts: [], default_effort: 'medium', can_disable_thinking: false });
+const noThink = html({ no_think_supported: true, gateway_effort: 'no_think' });
+const noThinkDefault = html({ no_think_supported: true, gateway_effort: '' });
+const fixedNoThink = html({ supported_efforts: [], default_effort: 'medium', can_disable_thinking: false, no_think_supported: true });
 process.stdout.write(JSON.stringify({
   hasSelect: sel.includes('data-effort-id="cn:glm-5.2"'),
   topOption: sel.includes('<option value="xhigh" selected>xhigh</option>'),
@@ -48,6 +51,10 @@ process.stdout.write(JSON.stringify({
   fixedCell: fixed.includes('<option value="medium" selected>medium</option>') && fixed.includes('disabled'),
   noImage: html({ image_generation: true }).includes('data-effort-id'),
   noTier: html({ supported_efforts: [], supports_reasoning: true, default_effort: '' }).includes('data-effort-id'),
+  noThinkOption: noThink.includes('<option value="no_think" selected>no_think</option>'),
+  noThinkNotDefault: noThinkDefault.includes('<option value="xhigh" selected>xhigh</option>'),
+  fixedNoThinkEnabled: fixedNoThink.includes('<option value="no_think">no_think</option>') && !fixedNoThink.includes('disabled'),
+  noThinkHiddenElsewhere: !sel.includes('no_think'),
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "gateway-effort-*.cjs")
 	if err != nil {
@@ -61,7 +68,7 @@ process.stdout.write(JSON.stringify({
 	if err != nil {
 		t.Fatalf("gateway effort node test failed: %v\n%s", err, out)
 	}
-	const want = `{"hasSelect":true,"topOption":true,"offOption":true,"offSelected":true,"tiers":4,"noSynthetic":true,"disabled":true,"fixedCell":true,"noImage":false,"noTier":false}`
+	const want = `{"hasSelect":true,"topOption":true,"offOption":true,"offSelected":true,"tiers":4,"noSynthetic":true,"disabled":true,"fixedCell":true,"noImage":false,"noTier":false,"noThinkOption":true,"noThinkNotDefault":true,"fixedNoThinkEnabled":true,"noThinkHiddenElsewhere":true}`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("gateway effort=%s want %s", strings.TrimSpace(string(out)), want)
 	}

@@ -1035,6 +1035,7 @@ func (p *Panel) withLiveFlags(entries []map[string]any) []map[string]any {
 			ClientPriority: s.ThinkingClientPriority,
 			OverrideScope:  s.ThinkingOverrideScope,
 			ModelDefaults:  s.ThinkingModelDefaults,
+			NoThinkModels:  s.ThinkingNoThinkModels,
 		}.Normalized()
 	}
 	out := make([]map[string]any, len(entries))
@@ -1052,6 +1053,7 @@ func (p *Panel) withLiveFlags(entries []map[string]any) []map[string]any {
 				realm, bare = "", id
 			}
 			supported, _ := e["supported_efforts"].([]string)
+			cp["no_think_supported"] = policy.NoThinkSupported(realm, bare)
 			want := policy.DefaultEffortFor(realm, bare)
 			if eff := upstream.ResolveGatewayEffort(want, supported); eff != "" {
 				cp["gateway_effort"] = eff

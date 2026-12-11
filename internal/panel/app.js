@@ -1602,18 +1602,23 @@ function mdRowHtml(m, pr) {
     ? String(m.default_effort).trim().toLowerCase() : '';
   if (fixedTier) gwOpts.push(fixedTier);
   if (m.can_disable_thinking && gwOpts.length && !gwOpts.includes('off')) gwOpts.push('off');
-  const gwTop = gwOpts.filter(t => t !== 'off')
+  // 手动维护的隐藏关思考开关（thinking.no_think_models）：只对清单内模型显示选项。
+  // 它不是可枚举的思考档位（不进 EFFORT_RANK），因此绝不参与「默认选最高档」的计算。
+  if (m.no_think_supported && !gwOpts.includes('no_think')) gwOpts.push('no_think');
+  const gwTop = gwOpts.filter(t => t !== 'off' && t !== 'no_think')
     .sort((a, b) => (EFFORT_RANK[b] || 0) - (EFFORT_RANK[a] || 0))[0] || '';
   const gwPicked = gwOpts.includes(m.gateway_effort) ? m.gateway_effort : gwTop;
   let gw;
   if (m.image_generation || !gwOpts.length) {
     gw = '<td class="gw"><span style="color:var(--ink-3)">—</span></td>';
   } else {
-    const gwFixed = !!fixedTier && !m.can_disable_thinking;
+    // 固定档模型若进了 no_think 清单仍然可调：隐藏开关是该模型唯一能改的网关行为。
+    const gwFixed = !!fixedTier && !m.can_disable_thinking && !m.no_think_supported;
     const gwDisabled = m.gateway_policy_enabled === false || gwFixed;
     const gwTitle = m.gateway_policy_enabled === false
       ? ' title="思考档位策略已关闭，网关不会注入档位；到「配置 → 思考档位」打开"'
-      : (gwFixed ? ' title="上游固定档，网关只需跟随，不可调"' : '');
+      : (gwFixed ? ' title="上游固定档，网关只需跟随，不可调"'
+        : (m.no_think_supported ? ' title="no_think 是私有关闭开关：选中后网关出站写 reasoning_effort=no_think（该模型只认这个私有值，通用关闭写法对它无效）"' : ''));
     gw = '<td class="gw"><select data-effort-id="' + esc(m.id) + '"' +
       (gwDisabled ? ' disabled' : '') + gwTitle + '>' +
       gwOpts.map(t => '<option value="' + esc(t) + '"' + (t === gwPicked ? ' selected' : '') + '>' + esc(t) + '</option>').join('') +
@@ -2265,6 +2270,7 @@ const CFG_MAP = {
   models_bare_realm: ['models', 'bare_realm'],
   thinking_enabled: ['thinking', 'enabled'],
   thinking_default_effort: ['thinking', 'default_effort'],
+  thinking_no_think_models: ['thinking', 'no_think_models'],
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
   global_chat_base: ['global', 'chat_base'], global_billing_base: ['global', 'billing_base'],
 };
@@ -2385,7 +2391,7 @@ function collectConfig() {
       }
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。
       // 白名单同款语义（issue #68）：空串显式发空数组 = 关闭白名单。
-      else if (name === 'models_hidden' || name === 'models_allowed') v = raw.split(/[,，\s]+/).filter(Boolean);
+      else if (name === 'models_hidden' || name === 'models_allowed' || name === 'thinking_no_think_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
       else if (name === 'ip_blacklist') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 模型映射：条目用分号/换行分隔；值里用 | 分隔多个候选，按顺序降级。

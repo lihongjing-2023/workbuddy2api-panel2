@@ -500,9 +500,16 @@ type Config struct {
 		//   "all" = 档位与开关一起覆盖：客户端的关闭意图也会被改写成开启 + 目标档。
 		OverrideScope string `json:"override_scope"`
 		// ModelDefaults 按模型覆盖 DefaultEffort：键 "cn:model" / "global:model"
-		// （精确到域）或裸 "model"（两域共用）；值 "max"/"high"/…，或 "inherit"
-		// 表示不覆盖。解析时剔除空值与 inherit，键值统一转小写。
+		// （精确到域）或裸 "model"（两域共用）；值 "max"/"high"/…、"off" 或
+		// "no_think"，或 "inherit" 表示不覆盖。解析时剔除空值与 inherit，键值统一转小写。
+		// "no_think" 走隐藏开关：出站写 reasoning_effort="no_think" 关思考。
 		ModelDefaults map[string]string `json:"model_defaults,omitempty"`
+		// NoThinkModels 手动维护：只认私有值 no_think 的模型清单（"cn:xxx" /
+		// "global:xxx" 精确到域，裸名两域共用），例如 cn:hy4flash-free。
+		// 两个作用：面板「网关档位」下拉是否显示 no_think 选项；出站时把
+		// 「关闭思考」按实际出站模型翻译成它认的形态（见 upstream.translateThinkingOff）。
+		// 面板以逗号/空白分隔输入，落盘为 JSON 数组。
+		NoThinkModels []string `json:"no_think_models,omitempty"`
 	} `json:"thinking"`
 
 	Prompt struct {
@@ -1223,6 +1230,9 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_THINKING_OVERRIDE_SCOPE"); v != "" {
 		c.Thinking.OverrideScope = v
 	}
+	if v := os.Getenv("WB2A_THINKING_NO_THINK_MODELS"); v != "" {
+		c.Thinking.NoThinkModels = strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
 	}
@@ -1315,6 +1325,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_THINKING_DEFAULT_EFFORT", "thinking.default_effort", ""},
 		{"WB2A_THINKING_CLIENT_PRIORITY", "thinking.client_priority", "bool"},
 		{"WB2A_THINKING_OVERRIDE_SCOPE", "thinking.override_scope", ""},
+		{"WB2A_THINKING_NO_THINK_MODELS", "thinking.no_think_models", ""},
 		{"WB2A_EXPIRING_SOON", "pool.expiring_soon", ""}, {"WB2A_PREFER_EXPIRING", "pool.prefer_expiring", "bool"},
 		{"WB2A_SCHEDULE_JITTER_MINUTES", "schedule.jitter_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MINUTES", "schedule.account_spread_minutes", "int"},
@@ -1782,8 +1793,10 @@ func (c *Config) normalizeThinking() error {
 	if c.Thinking.DefaultEffort == "" {
 		c.Thinking.DefaultEffort = upstream.DefaultGatewayEffort
 	}
-	if c.Thinking.DefaultEffort == "off" || !upstream.IsEffortLevel(c.Thinking.DefaultEffort) {
-		return fmt.Errorf("thinking.default_effort: %q 不是合法档位（max 或 low/medium/high/xhigh 等）", c.Thinking.DefaultEffort)
+	// no_think / off 是「按模型关闭思考」的表达，不能当全局默认档：那等于给所有
+	// 模型都注入关闭开关，绝大多数上游并不认 no_think（no_think 是隐藏特性）。
+	if c.Thinking.DefaultEffort == "off" || c.Thinking.DefaultEffort == upstream.EffortNoThink || !upstream.IsEffortLevel(c.Thinking.DefaultEffort) {
+		return fmt.Errorf("thinking.default_effort: %q 不是合法档位（no_think/off 只能按模型覆盖，全局请用 max 或 low/medium/high/xhigh 等）", c.Thinking.DefaultEffort)
 	}
 	scope := strings.ToLower(strings.TrimSpace(c.Thinking.OverrideScope))
 	if scope == "" {
@@ -1793,6 +1806,8 @@ func (c *Config) normalizeThinking() error {
 		return fmt.Errorf("thinking.override_scope: %q 不是合法作用域（level = 只覆盖档位、保留关闭意图；all = 档位与开关一起覆盖）", c.Thinking.OverrideScope)
 	}
 	c.Thinking.OverrideScope = scope
+	c.Thinking.NoThinkModels = normalizeNoThinkModels(c.Thinking.NoThinkModels)
+	// 清单必须先归一化再校验 model_defaults：下面要拿它判「这个模型认不认 no_think」。
 	out := make(map[string]string, len(c.Thinking.ModelDefaults))
 	for k, v := range c.Thinking.ModelDefaults {
 		key := strings.ToLower(strings.TrimSpace(k))
@@ -1804,12 +1819,53 @@ func (c *Config) normalizeThinking() error {
 			continue // 显式不覆盖：等价于删除该键
 		}
 		if !upstream.IsEffortLevel(val) {
-			return fmt.Errorf("thinking.model_defaults[%q]: %q 不是合法档位（max/xhigh/high/medium/low/minimal/off，或 inherit 表示不覆盖）", k, v)
+			return fmt.Errorf("thinking.model_defaults[%q]: %q 不是合法档位（max/xhigh/high/medium/low/minimal/off/no_think，或 inherit 表示不覆盖）", k, v)
+		}
+		if val == upstream.EffortNoThink && !noThinkListCovers(c.Thinking.NoThinkModels, key) {
+			// 出站翻译层会把清单外模型的 no_think 换成 off（否则上游 400），那这个
+			// 「固定关思考」就退化成了通用 off——与操作员写 no_think 的意图不符，
+			// 且多半因为该模型压根关不掉而静默失效。配置期直接拒绝，别等线上才发现。
+			return fmt.Errorf("thinking.model_defaults[%q]: no_think 只能用在 thinking.no_think_models 清单内的模型（该模型不认这个私有值，上游会 400）；要么把它加进清单，要么改用 off", k)
 		}
 		out[key] = val
 	}
 	c.Thinking.ModelDefaults = out
 	return nil
+}
+
+// noThinkListCovers 清单是否覆盖该 model_defaults 键。键与清单同语法：
+// "realm:model" 精确到域、裸 "model" 两域共用；清单里的精确键只覆盖同域，
+// 故这里按「键本身在清单里」判（键已是操作员想作用的那个域）。
+func noThinkListCovers(list []string, key string) bool {
+	for _, entry := range list {
+		if entry == key {
+			return true
+		}
+		// 清单写裸名（两域共用）时，"cn:xxx" / "global:xxx" 的键都算被覆盖。
+		if _, bare, ok := strings.Cut(key, ":"); ok && entry == bare {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeNoThinkModels 归一化手动维护的 no_think 模型清单：小写去空白、去重、丢空。
+// 面板以逗号/空白分隔的字符串提交，直接编辑配置也能写 JSON 数组。
+func normalizeNoThinkModels(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, entry := range in {
+		s := strings.ToLower(strings.TrimSpace(entry))
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (c *Config) normalizePrompt() error {

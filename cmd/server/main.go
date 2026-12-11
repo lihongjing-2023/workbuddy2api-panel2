@@ -478,6 +478,7 @@ func main() {
 		ThinkingClientPriority: cfg.Thinking.ClientPriority,
 		ThinkingOverrideScope:  cfg.Thinking.OverrideScope,
 		ThinkingModelDefaults:  cfg.Thinking.ModelDefaults,
+		ThinkingNoThinkModels:  cfg.Thinking.NoThinkModels,
 	})
 	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
@@ -1015,6 +1016,7 @@ func effortPolicyOf(cfg *Config) *upstream.EffortPolicy {
 		ClientPriority: cfg.Thinking.ClientPriority,
 		OverrideScope:  cfg.Thinking.OverrideScope,
 		ModelDefaults:  cfg.Thinking.ModelDefaults,
+		NoThinkModels:  cfg.Thinking.NoThinkModels,
 	}
 }
 
@@ -1142,6 +1144,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ThinkingClientPriority: newCfg.Thinking.ClientPriority,
 		ThinkingOverrideScope:  newCfg.Thinking.OverrideScope,
 		ThinkingModelDefaults:  newCfg.Thinking.ModelDefaults,
+		ThinkingNoThinkModels:  newCfg.Thinking.NoThinkModels,
 		ModelFallback:          newCfg.Pool.ModelFallback,
 	})
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)

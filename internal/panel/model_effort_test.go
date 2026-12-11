@@ -81,6 +81,36 @@ func TestSetModelEffortAcceptsOff(t *testing.T) {
 	}
 }
 
+// TestSetModelEffortAcceptsNoThink no_think 是手动维护的隐藏关思考档位：
+// 面板把「网关档位」选成 no_think 时，原样写进 thinking.model_defaults。
+func TestSetModelEffortAcceptsNoThink(t *testing.T) {
+	var saved map[string]any
+	pn := New(Config{
+		Version: "test", APIKey: "k",
+		LoadConfig: func() (any, error) {
+			return map[string]any{"thinking": map[string]any{"model_defaults": map[string]any{}}}, nil
+		},
+		SaveConfig: func(raw []byte) ([]string, error) {
+			if err := json.Unmarshal(raw, &saved); err != nil {
+				t.Fatalf("saved body is not JSON: %v (%s)", err, raw)
+			}
+			return nil, nil
+		},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/panel/api/model_effort",
+		strings.NewReader(`{"id":"cn:hy4flash-free","effort":"no_think"}`))
+	pn.setModelEffort(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	thinking, _ := saved["thinking"].(map[string]any)
+	got, _ := thinking["model_defaults"].(map[string]any)
+	if got["cn:hy4flash-free"] != "no_think" {
+		t.Errorf("no_think 应原样写入：%v", got)
+	}
+}
+
 // TestSetModelEffortRejectsInvalid 非法输入一律 400 且不落盘：id 必须带域前缀，
 // effort 只能是合法档位或 off。
 func TestSetModelEffortRejectsInvalid(t *testing.T) {

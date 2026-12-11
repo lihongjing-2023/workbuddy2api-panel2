@@ -195,6 +195,12 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	// 晚一步就会被 injectThinking 写成 thinking.type=disabled 并删掉档位。
 	// client_priority=true 时这里只在「客户端没发档位」时补默认档。
 	policyEffort := applyEffortPolicy(obj, modelName, efforts[modelName], policy, realm)
+	// 关闭思考的形态翻译（见 effort_policy.go translateThinkingOff）：模型映射把
+	// deepseek 换成了 hy4 时，客户端的 off / thinking.type=disabled 在 hy4 上静默
+	// 失效（实测仍返回 240 思考 token），这里换成该模型认的说法。必须晚于
+	// applyEffortPolicy（它可能把关闭改写成开启+目标档）、早于 injectThinking
+	// （后者见到 thinking.type=disabled 会删档位并就此定稿）。
+	offTranslated := translateThinkingOff(obj, modelName, policy, realm)
 	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
 	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
 	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
@@ -205,6 +211,15 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 		// 但 effective 以实际写入值为准（off/disabled 被改写的场景 normalize
 		// 也可能返回空）。
 		effort = policyEffort
+	}
+	if offTranslated {
+		// 翻译后出站体里写的是 no_think / off：两者都不是可枚举档位，normalize
+		// 返回的值不作数，以翻译结果为准（日志与面板据此显示关闭形态）。
+		if effortValueNoThink(obj) {
+			effort = EffortNoThink
+		} else {
+			effort = EffortOff
+		}
 	}
 	// 输出预算下限（见 output_budget.go）：客户端既要高档位思考、又把 max_tokens
 	// 给得比「这一档的思考都装不下」还小的时候，抬到该档的下限。抬的是上限不是
