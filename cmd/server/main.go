@@ -1066,6 +1066,7 @@ func sysplitPolicyOf(cfg *Config) sysplit.Policy {
 	return sysplit.Policy{
 		Enabled:        s.Enabled,
 		Prefix:         s.Prefix,
+		Prefixes:       s.Prefixes,
 		AutoExplore:    s.AutoExplore,
 		ExploreSamples: s.ExploreSamples,
 		MinPrefixBytes: s.MinPrefixBytes,
@@ -1109,11 +1110,13 @@ func sysSplitDesc(cfg *Config) string {
 	if len(s.Models) > 0 {
 		scope = strings.Join(s.Models, ", ")
 	}
-	if s.Prefix != "" {
-		return fmt.Sprintf("固定前缀 %d 字节（显式配置，不匹配即不拆），生效范围 %s", len(s.Prefix), scope)
+	explicit := sysplitPolicyOf(cfg).Normalized().ExplicitPrefixCount()
+	if explicit > 0 {
+		return fmt.Sprintf("显式固定前缀 %d 条（最长命中优先，全部不命中即不拆、不探索），生效范围 %s",
+			explicit, scope)
 	}
 	if s.AutoExplore {
-		return fmt.Sprintf("自动探索（%d 条不同 system 样本、公共前缀 ≥%d 字节后锁定），生效范围 %s",
+		return fmt.Sprintf("自动探索（%d 条不同 system 样本、公共前缀 ≥%d 字节后锁定；只锁一条，多套模板请用 prefixes 显式列举），生效范围 %s",
 			sysplitPolicyOf(cfg).Normalized().ExploreSamples,
 			sysplitPolicyOf(cfg).Normalized().MinPrefixBytes, scope)
 	}

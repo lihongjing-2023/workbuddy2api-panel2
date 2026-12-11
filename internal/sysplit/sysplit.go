@@ -20,16 +20,20 @@
 //   - 动态段追加在**末尾**（不是插在 tool 结果中间），不破坏 tool 配对；
 //   - 一个字符都不改：前缀 + 动态段拼回去逐字等于原 system。
 //
-// 前缀来源两种：显式配置（policy.Prefix，逐字使用，不匹配即不拆）或自动探索——
-// 采样若干条**不同**的 system 文本求最长公共前缀（LCP），样本数与长度达阈后锁定；
-// 锁定后不再变动（防抖：前缀一抖，粘性键与缓存槽全废），客户端模板真变了（连续
-// 多次不匹配）才解锁重新探索。
+// 前缀来源两种：
+//   - 显式配置（Prefix 单条 / Prefixes 多条）：逐字匹配，**最长命中优先**；配了显式前缀
+//     就不探索，全部不命中即不拆（安全降级），且永不因不匹配而解锁；
+//   - 自动探索（显式前缀为空时）：采样若干条**不同**的 system 文本求最长公共前缀（LCP），
+//     样本数与长度达阈后锁定；锁定后不再变动（防抖：前缀一抖，粘性键与缓存槽全废），
+//     客户端模板真变了（连续多次不匹配）才解锁重新探索。探索只锁**一条**前缀——
+//     多套模板并存时请用 Prefixes 显式列举，否则不同模板的样本会把公共前缀拉短。
 package sysplit
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +53,9 @@ const (
 	DefaultMaxPrefixBytes = 64 << 10
 	// DefaultTailRole 动态段追加到末尾时的角色。
 	DefaultTailRole = "user"
+	// MaxExplicitPrefixes 显式前缀条数上限（config 层校验用；包内超限部分静默丢弃）。
+	// 每条前缀逐字常驻内存，条数要有界。
+	MaxExplicitPrefixes = 64
 	// maxSamples 样本数硬上限：system 形态太杂（超过它仍达不成长前缀）时不再锁定，
 	// 避免无限采样把内存吃满。
 	maxSamples = 16
@@ -58,9 +65,13 @@ const (
 type Policy struct {
 	// Enabled 总开关；false = 整条链路零改动（Split 直接原样返回，连解析都不做）。
 	Enabled bool
-	// Prefix 显式固定前缀；非空时逐字使用、不探索、不解锁。不匹配即不拆（安全降级）。
+	// Prefix 单条显式固定前缀（向后兼容字段）；与 Prefixes 合并后一起参与匹配。
 	Prefix string
-	// AutoExplore 前缀为空时是否自动探索最长公共前缀。
+	// Prefixes 多条显式固定前缀：按**最长命中优先**匹配（一条 system 同时命中长短两条
+	// 前缀时取长的，动态段更短、前缀缓存更省）。配了任一显式前缀就不探索，
+	// 全部不命中即不拆（安全降级），永不因不匹配而解锁。
+	Prefixes []string
+	// AutoExplore 显式前缀为空时是否自动探索最长公共前缀。
 	AutoExplore bool
 	// ExploreSamples 锁定前缀所需的不同 system 样本数；<=0 回落默认 3。
 	ExploreSamples int
@@ -78,7 +89,7 @@ type Policy struct {
 	Models []string
 }
 
-// Normalized 返回补全默认值后的副本。
+// Normalized 返回补全默认值后的副本（显式前缀原样保留：前缀必须逐字匹配，不做 trim）。
 func (p Policy) Normalized() Policy {
 	if p.ExploreSamples <= 0 {
 		p.ExploreSamples = DefaultExploreSamples
@@ -107,6 +118,34 @@ func (p Policy) Normalized() Policy {
 	p.Models = normalizeModels(p.Models)
 	return p
 }
+
+// explicitPrefixes 合并 Prefix + Prefixes：丢空串、去重、按长度降序（最长命中优先），
+// 超 MaxExplicitPrefixes 的部分丢弃。**不做 trim**——前缀必须逐字匹配，客户端模板的
+// 首尾空白是内容的一部分。
+func (p Policy) explicitPrefixes() []string {
+	seen := make(map[string]bool, len(p.Prefixes)+1)
+	out := make([]string, 0, len(p.Prefixes)+1)
+	add := func(s string) {
+		if s == "" || seen[s] || len(out) >= MaxExplicitPrefixes {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(p.Prefix)
+	for _, s := range p.Prefixes {
+		add(s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	return out
+}
+
+// ExplicitPrefixCount 合并 Prefix + Prefixes 后的显式前缀条数（去重、丢空、钳上限）。
+// 启动日志与配置校验用：>0 即「配了显式前缀 → 不探索」。
+func (p Policy) ExplicitPrefixCount() int { return len(p.explicitPrefixes()) }
 
 // AppliesTo 报告该 (域, 模型) 是否在生效清单里。清单为空 = 全部生效。
 func (p Policy) AppliesTo(realm, model string) bool {
@@ -144,30 +183,34 @@ func normalizeModels(in []string) []string {
 	return out
 }
 
+// state 策略与显式前缀的不可变快照（热更新整体替换，读侧只 Load 一次，无数据竞争）。
+type state struct {
+	policy   Policy
+	explicit []string // 已合并去重、按长度降序的显式前缀
+}
+
+func newState(p Policy) *state {
+	np := p.Normalized()
+	return &state{policy: np, explicit: np.explicitPrefixes()}
+}
+
 // Splitter 拆分器：策略可热更新，探索状态进程内（重启清零，重新探索）。
 type Splitter struct {
-	policy atomic.Pointer[Policy]
+	st atomic.Pointer[state]
 
 	mu       sync.Mutex
 	samples  []string        // system 头部样本（截断到 MaxPrefixBytes）
 	seen     map[string]bool // 样本去重表（键 = **完整** system 文本的摘要）
 	mismatch int             // 锁定后连续不匹配次数
-	// locked 锁定的前缀；nil = 未锁定。显式配置的前缀同样写在这里（explicit 区分
-	// 「配置给的」与「探索出来的」：前者永不因不匹配而解锁）。
-	locked   atomic.Pointer[string]
-	explicit bool
+	// locked **探索出来的**前缀；nil = 未锁定。显式前缀不写这里（它们随策略快照走，
+	// 永不因不匹配而解锁）。
+	locked atomic.Pointer[string]
 }
 
-// New 构建拆分器。显式前缀直接锁定，不探索。
+// New 构建拆分器。
 func New(p Policy) *Splitter {
 	s := &Splitter{seen: map[string]bool{}}
-	np := p.Normalized()
-	s.policy.Store(&np)
-	if np.Prefix != "" {
-		prefix := np.Prefix
-		s.locked.Store(&prefix)
-		s.explicit = true
-	}
+	s.st.Store(newState(p))
 	return s
 }
 
@@ -176,32 +219,38 @@ func (s *Splitter) Policy() Policy {
 	if s == nil {
 		return Policy{}
 	}
-	if p := s.policy.Load(); p != nil {
-		return *p
+	if st := s.st.Load(); st != nil {
+		return st.policy
 	}
 	return Policy{}
 }
 
-// SetPolicy 热更新策略：样本与锁定状态一并重置（前缀变了，旧的探索结论不再作数）。
+// Prefixes 返回当前生效的显式前缀清单（已合并去重、按长度降序；副本）。
+func (s *Splitter) Prefixes() []string {
+	if s == nil {
+		return nil
+	}
+	st := s.st.Load()
+	if st == nil || len(st.explicit) == 0 {
+		return nil
+	}
+	return append([]string(nil), st.explicit...)
+}
+
+// SetPolicy 热更新策略：样本与探索锁定状态一并重置（前缀变了，旧的探索结论不再作数）。
 func (s *Splitter) SetPolicy(p Policy) {
 	if s == nil {
 		return
 	}
-	np := p.Normalized()
-	s.policy.Store(&np)
+	s.st.Store(newState(p))
 	s.mu.Lock()
 	s.samples, s.seen, s.mismatch = nil, map[string]bool{}, 0
-	s.explicit = np.Prefix != ""
 	s.mu.Unlock()
-	if np.Prefix != "" {
-		prefix := np.Prefix
-		s.locked.Store(&prefix)
-		return
-	}
 	s.locked.Store(nil)
 }
 
-// Prefix 返回当前锁定的前缀；ok=false 表示尚未锁定（探索未达阈 / 未启用探索）。
+// Prefix 返回**探索**锁定的前缀；ok=false 表示尚未锁定（探索未达阈 / 未启用探索 /
+// 配了显式前缀——显式前缀用 Prefixes() 读）。
 func (s *Splitter) Prefix() (string, bool) {
 	if s == nil {
 		return "", false
@@ -220,10 +269,11 @@ func (s *Splitter) Split(body []byte, realm, model string) ([]byte, bool) {
 	if s == nil || len(body) == 0 {
 		return body, false
 	}
-	p := s.policy.Load()
-	if p == nil || !p.Enabled {
+	st := s.st.Load()
+	if st == nil || !st.policy.Enabled {
 		return body, false
 	}
+	p := st.policy
 	if !p.AppliesTo(realm, model) {
 		return body, false
 	}
@@ -247,7 +297,7 @@ func (s *Splitter) Split(body []byte, realm, model string) ([]byte, bool) {
 	if !ok || text == "" {
 		return body, false
 	}
-	prefix := s.resolve(text, p)
+	prefix := s.resolve(text, st)
 	if prefix == "" || !strings.HasPrefix(text, prefix) {
 		return body, false
 	}
@@ -279,16 +329,26 @@ func (s *Splitter) Split(body []byte, realm, model string) ([]byte, bool) {
 }
 
 // resolve 取得本次应使用的前缀（空串 = 本次不拆）。
-func (s *Splitter) resolve(text string, p *Policy) string {
+func (s *Splitter) resolve(text string, st *state) string {
+	// 显式前缀优先：按长度降序取第一条命中（最长命中 = 动态段最短、缓存最省）。
+	// 配了显式前缀就不探索、也不解锁——配置是权威，全部不命中即不拆。
+	if len(st.explicit) > 0 {
+		for _, prefix := range st.explicit {
+			if strings.HasPrefix(text, prefix) {
+				return prefix
+			}
+		}
+		return ""
+	}
 	if v := s.locked.Load(); v != nil {
 		if strings.HasPrefix(text, *v) {
 			return *v
 		}
-		// 不匹配：显式前缀永不解锁；探索出来的前缀连续多次不匹配才解锁重探索
-		// （客户端换了模板），避免单条异形请求把稳定前缀打掉。
+		// 探索出来的前缀连续多次不匹配才解锁重探索（客户端换了模板），
+		// 避免单条异形请求把稳定前缀打掉。
 		s.mu.Lock()
 		s.mismatch++
-		unlock := !s.explicit && s.mismatch >= p.ExploreSamples
+		unlock := s.mismatch >= st.policy.ExploreSamples
 		if unlock {
 			s.samples, s.seen, s.mismatch = nil, map[string]bool{}, 0
 		}
@@ -298,14 +358,14 @@ func (s *Splitter) resolve(text string, p *Policy) string {
 		}
 		return ""
 	}
-	if !p.AutoExplore {
+	if !st.policy.AutoExplore {
 		return ""
 	}
-	return s.explore(text, p)
+	return s.explore(text, st.policy)
 }
 
 // explore 采样并尝试锁定最长公共前缀；未达阈返回空串。
-func (s *Splitter) explore(text string, p *Policy) string {
+func (s *Splitter) explore(text string, p Policy) string {
 	sample := text
 	if len(sample) > p.MaxPrefixBytes {
 		sample = trimToRuneBoundary(sample[:p.MaxPrefixBytes])

@@ -245,17 +245,86 @@ func TestExploreUnlocksAfterRepeatedMismatch(t *testing.T) {
 	}
 }
 
-// 显式前缀永不因不匹配而解锁。
+// 显式前缀永不因不匹配而解锁（也永不触发探索）。
 func TestExplicitPrefixNeverUnlocks(t *testing.T) {
-	s := New(Policy{Enabled: true, Prefix: "FIXED", ExploreSamples: 1})
+	s := New(Policy{Enabled: true, Prefix: "FIXED", AutoExplore: true, ExploreSamples: 1})
 	for i := 0; i < 5; i++ {
 		if _, ok := s.Split(bodyWith("OTHER tail"), "cn", "m"); ok {
 			t.Fatal("不匹配不得拆分")
 		}
 	}
-	prefix, locked := s.Prefix()
-	if !locked || prefix != "FIXED" {
-		t.Fatalf("显式前缀必须保持锁定：%q %v", prefix, locked)
+	if got := s.Prefixes(); len(got) != 1 || got[0] != "FIXED" {
+		t.Fatalf("显式前缀必须原样保留：%v", got)
+	}
+	if _, locked := s.Prefix(); locked {
+		t.Fatal("配了显式前缀就不该探索锁定")
+	}
+}
+
+// 多条显式前缀：各自命中各自拆；一条 system 同时命中长短两条时取长的。
+func TestMultipleExplicitPrefixes(t *testing.T) {
+	short := "规则 A："
+	long := "规则 A：\n规则 B：更长的那一套"
+	s := New(Policy{Enabled: true, Prefixes: []string{short, long}, NoAnchor: true})
+
+	// 只命中短前缀 → 用短前缀拆。
+	out, ok := s.Split(bodyWith(short+"动态段"), "cn", "m")
+	if !ok {
+		t.Fatal("命中短前缀应拆分")
+	}
+	msgs := decode(t, out)
+	if msgs[0]["content"] != short || msgs[len(msgs)-1]["content"] != "动态段" {
+		t.Fatalf("短前缀拆分错误：%v", msgs)
+	}
+
+	// 同时命中长短两条 → 取长的（动态段更短、前缀缓存更省）。
+	out, ok = s.Split(bodyWith(long+"动态段"), "cn", "m")
+	if !ok {
+		t.Fatal("命中长前缀应拆分")
+	}
+	msgs = decode(t, out)
+	if msgs[0]["content"] != long || msgs[len(msgs)-1]["content"] != "动态段" {
+		t.Fatalf("最长命中优先：%v", msgs)
+	}
+
+	// 全部不命中 → 不拆（配了显式前缀就不探索）。
+	raw := bodyWith("完全另一套模板 动态段")
+	if out, ok := s.Split(raw, "cn", "m"); ok || string(out) != string(raw) {
+		t.Fatal("全部不命中时必须原样返回")
+	}
+}
+
+// Prefix（单条）与 Prefixes（多条）合并去重、按长度降序；不做 trim（逐字匹配）。
+func TestExplicitPrefixesMerge(t *testing.T) {
+	p := Policy{Prefix: "A", Prefixes: []string{"", "A", " ABC ", "B"}}
+	got := p.explicitPrefixes()
+	want := []string{" ABC ", "A", "B"} // 长度降序；重复的 "A" 去重；空串丢弃
+	if len(got) != len(want) {
+		t.Fatalf("合并结果错误：%v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("合并结果错误：%v want %v", got, want)
+		}
+	}
+	// 超上限丢弃（内存有界）。
+	many := make([]string, MaxExplicitPrefixes+10)
+	for i := range many {
+		many[i] = strings.Repeat("x", i+1)
+	}
+	if n := len(Policy{Prefixes: many}.explicitPrefixes()); n != MaxExplicitPrefixes {
+		t.Fatalf("应钳到 %d 条，got=%d", MaxExplicitPrefixes, n)
+	}
+}
+
+// 配了显式前缀就不探索（哪怕 AutoExplore=true）。
+func TestExplicitPrefixesDisableExplore(t *testing.T) {
+	s := New(Policy{Enabled: true, Prefixes: []string{"P"}, AutoExplore: true, MinPrefixBytes: 1, ExploreSamples: 2})
+	for i := 0; i < 5; i++ {
+		s.Split(bodyWith("另一套"+string(rune('a'+i))), "cn", "m")
+	}
+	if _, locked := s.Prefix(); locked {
+		t.Fatal("配了显式前缀时不得探索锁定")
 	}
 }
 
@@ -374,11 +443,17 @@ func TestSetPolicyResetsLock(t *testing.T) {
 	if _, locked := s.Prefix(); !locked {
 		t.Fatal("应已锁定")
 	}
-	s.SetPolicy(Policy{Enabled: true, Prefix: "EXPLICIT"})
-	if p, locked := s.Prefix(); !locked || p != "EXPLICIT" {
-		t.Fatalf("热更新后应锁定显式前缀：%q %v", p, locked)
+	s.SetPolicy(Policy{Enabled: true, Prefixes: []string{"EXPLICIT"}})
+	if got := s.Prefixes(); len(got) != 1 || got[0] != "EXPLICIT" {
+		t.Fatalf("热更新后应生效显式前缀：%v", got)
+	}
+	if _, locked := s.Prefix(); locked {
+		t.Fatal("配了显式前缀后探索锁定应作废")
 	}
 	s.SetPolicy(Policy{Enabled: true})
+	if got := s.Prefixes(); len(got) != 0 {
+		t.Fatalf("清空前缀后显式清单应为空：%v", got)
+	}
 	if _, locked := s.Prefix(); locked {
 		t.Fatal("清空前缀后应回到未锁定")
 	}

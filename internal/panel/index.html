@@ -2350,9 +2350,12 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <code>system(固定前缀) + 固定锚点 + 原其余消息 + 末尾 user(动态段)</code>：
               派生粘性键与上游前缀缓存都只依赖稳定前缀，动态段离生成位置更近、强调效果不降反升。
               一个字符都不改（前缀 + 动态段拼回去逐字等于原 system）。默认关闭，保存即热生效</div>
-            <label class="fld"><span class="lb">固定 system 前缀</span>
+            <label class="fld"><span class="lb">固定 system 前缀（单条）</span>
               <textarea name="system_split_prefix" rows="4" placeholder="留空 = 自动探索"></textarea>
-              <span class="hint">逐字使用；不匹配即不拆（安全降级）、永不因不匹配解锁。留空且开启「自动探索」时由网关采样求最长公共前缀</span></label>
+              <span class="hint">逐字使用；不匹配即不拆（安全降级）、永不因不匹配解锁。与下面的「多条固定前缀」合并后一起匹配；两者都空且开启「自动探索」时由网关采样求最长公共前缀</span></label>
+            <label class="fld"><span class="lb">多条固定 system 前缀</span>
+              <textarea name="system_split_prefixes" rows="6" placeholder='["模板 A 的固定前缀", "模板 B 的固定前缀"]'></textarea>
+              <span class="hint">JSON 字符串数组：多套模板 / 多客户端各配一条，<strong>最长命中优先</strong>（一条 system 同时命中长短两条时取长的，动态段更短、缓存更省）。配了任一条显式前缀就<strong>不探索</strong>，全部不命中即不拆。最多 64 条，超限保存会被拒绝；留空 = 清空已配的多条前缀</span></label>
             <div class="switch" style="margin-top:10px"><span class="lb">自动探索前缀</span>
               <input type="checkbox" name="system_split_auto_explore"></div>
             <div class="hint" style="margin-top:6px">采样若干条<strong>不同</strong>的 system 求最长公共前缀，样本数与长度达阈后锁定；锁定后不再变动（前缀一抖，粘性键与缓存槽全废），客户端模板真变了（连续多次不匹配）才解锁重探索</div>

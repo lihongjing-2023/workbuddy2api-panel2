@@ -2288,6 +2288,7 @@ const CFG_MAP = {
   cache_warmup_window_seconds: ['cache_warmup', 'window_seconds'],
   system_split_enabled: ['system_split', 'enabled'],
   system_split_prefix: ['system_split', 'prefix'],
+  system_split_prefixes: ['system_split', 'prefixes'],
   system_split_auto_explore: ['system_split', 'auto_explore'],
   system_split_explore_samples: ['system_split', 'explore_samples'],
   system_split_min_prefix_bytes: ['system_split', 'min_prefix_bytes'],
@@ -2337,7 +2338,7 @@ async function loadConfig() {
       el.title = el.disabled ? '此项由启动环境变量设置，请在部署配置中修改。' : '';
       const v = dig(cfgLoaded, path);
       if (el.type === 'checkbox') el.checked = !!v;
-      else if (name === 'usage_cache_hit_rewrite_buckets') el.value = v == null ? '' : JSON.stringify(v);
+      else if (name === 'usage_cache_hit_rewrite_buckets' || name === 'system_split_prefixes') el.value = v == null ? '' : JSON.stringify(v);
       else if (Array.isArray(v)) el.value = v.join(', ');
       // 按模型覆盖档位（对象）：回显成「模型=档位」多行文本，与 textarea 输入同形。
       else if (v && typeof v === 'object') el.value = Object.entries(v).map(([k, x]) => k + '=' + x).join('\n');
@@ -2416,6 +2417,17 @@ function collectConfig() {
             v = JSON.parse(raw);
             if (!Array.isArray(v)) throw new Error('必须是数组');
           } catch (e) { toast('缓存命中档位不是合法 JSON 数组：' + e.message, 'err'); continue; }
+        }
+      }
+      // 多条固定 system 前缀：JSON 字符串数组（前缀正文可能含逗号/换行，不能按分隔符切）。
+      // 留空 = 显式清空（发空数组，否则删不掉已配的前缀）。
+      else if (name === 'system_split_prefixes') {
+        if (raw === '') v = [];
+        else {
+          try {
+            v = JSON.parse(raw);
+            if (!Array.isArray(v) || v.some(x => typeof x !== 'string')) throw new Error('必须是字符串数组');
+          } catch (e) { toast('多条固定前缀不是合法的 JSON 字符串数组：' + e.message, 'err'); continue; }
         }
       }
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。

@@ -19,6 +19,7 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/prompt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
+	"github.com/misakano7545/workbuddy2api-panel/internal/sysplit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -694,9 +695,13 @@ type Config struct {
 	SystemSplit struct {
 		// Enabled 总开关；false = 不拆（行为与没有该功能完全一致）。
 		Enabled bool `json:"enabled"`
-		// Prefix 显式固定前缀（逐字使用，不匹配即不拆、永不因不匹配解锁）。
-		// 空 = 自动探索（AutoExplore）。
+		// Prefix 单条显式固定前缀（逐字使用，不匹配即不拆、永不因不匹配解锁）。
+		// 与 Prefixes 合并后一起参与匹配；两者都空 = 自动探索（AutoExplore）。
 		Prefix string `json:"prefix"`
+		// Prefixes 多条显式固定前缀（多套模板/多客户端各配一条）。按**最长命中优先**
+		// 匹配：一条 system 同时命中长短两条时取长的（动态段更短、前缀缓存更省）。
+		// 配了任一显式前缀就不探索，全部不命中即不拆（安全降级）。最多 64 条。
+		Prefixes []string `json:"prefixes,omitempty"`
 		// AutoExplore 前缀为空时自动探索：采样若干条**不同**的 system 求最长公共前缀，
 		// 样本数与长度达阈后锁定；锁定后不再变动，客户端模板真变了（连续多次不匹配）才解锁重探索。
 		AutoExplore bool `json:"auto_explore"`
@@ -1344,6 +1349,14 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_SYSTEM_SPLIT_PREFIX"); v != "" {
 		c.SystemSplit.Prefix = v
 	}
+	// 多条前缀用 JSON 数组（前缀正文可能含逗号/换行，不能用分隔符切）。
+	// 解析失败视为不生效（与其它 env 同口径）。
+	if v := os.Getenv("WB2A_SYSTEM_SPLIT_PREFIXES"); v != "" {
+		var list []string
+		if json.Unmarshal([]byte(v), &list) == nil {
+			c.SystemSplit.Prefixes = list
+		}
+	}
 	if v := os.Getenv("WB2A_SYSTEM_SPLIT_AUTO_EXPLORE"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.SystemSplit.AutoExplore = b
@@ -1460,6 +1473,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_CACHE_WARMUP_WINDOW_SECONDS", "cache_warmup.window_seconds", "int"},
 		{"WB2A_SYSTEM_SPLIT_ENABLED", "system_split.enabled", "bool"},
 		{"WB2A_SYSTEM_SPLIT_PREFIX", "system_split.prefix", ""},
+		{"WB2A_SYSTEM_SPLIT_PREFIXES", "system_split.prefixes", ""},
 		{"WB2A_SYSTEM_SPLIT_AUTO_EXPLORE", "system_split.auto_explore", "bool"},
 		{"WB2A_SYSTEM_SPLIT_MODELS", "system_split.models", ""},
 		{"WB2A_SYSTEM_SPLIT_WARMUP_ENABLED", "system_split.warmup_enabled", "bool"},
@@ -2050,6 +2064,8 @@ func (c *Config) normalizeCacheWarmup() error {
 // 运行时补全（0 = 回落默认），这里只做「写错就点名」的校验：
 //   - tail_role 只允许 user：动态段追加在末尾，assistant 结尾的串上游不落盘、
 //     system 结尾可能被判首条不是 system 的同类渠道校验，收益为零风险不为零；
+//   - prefixes 条数超上限直接报错（每条前缀逐字常驻内存，条数要有界）——静默截断
+//     会让运维以为配了 N 条、实际只生效前 N 条；
 //   - no_anchor=true 时锚点无意义，但仍保留配置（预热会自动跳过，不算错配）。
 func (c *Config) normalizeSystemSplit() error {
 	s := &c.SystemSplit
@@ -2058,6 +2074,10 @@ func (c *Config) normalizeSystemSplit() error {
 		s.TailRole = v
 	default:
 		return fmt.Errorf("system_split.tail_role: %q 不是合法值（只允许 user）", s.TailRole)
+	}
+	if n := len(s.Prefixes); n > sysplit.MaxExplicitPrefixes {
+		return fmt.Errorf("system_split.prefixes: 配了 %d 条，超过上限 %d（每条前缀逐字常驻内存）",
+			n, sysplit.MaxExplicitPrefixes)
 	}
 	s.Models = normalizeNoThinkModels(s.Models)
 	s.WarmupModels = normalizeNoThinkModels(s.WarmupModels)
