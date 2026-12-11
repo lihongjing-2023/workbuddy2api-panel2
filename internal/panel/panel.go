@@ -654,17 +654,26 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("recent"); v == "0" || strings.EqualFold(v, "false") {
 		snap.Recent = nil
 	}
-	// 聚合接口只用来算成功率/可用性，不展示回包正文；带上就是每 5 秒几十 MB 的传输。
-	stripResponseBodies(snap.Recent)
+	// 聚合接口只用来算成功率/可用性，不展示上下文与回包正文；带上就是每 5 秒几十 MB 的传输。
+	stripEventBodies(snap.Recent)
 	writeJSON(w, http.StatusOK, snap)
 }
 
-// stripResponseBodies 去掉列表/聚合接口副本里的回包正文，只留 has_response 标记。
-// 单条回包最大几百 KB，列表（1000 条）/聚合（100 条）带上它会让一次轮询变成几十 MB；
-// 要正文的只有面板点行时的 request_detail（按 RequestID 取单条）。
+// stripEventBodies 去掉列表/聚合接口副本里的**正文**（会话上下文 + 响应回包），
+// 只留 has_context / has_response 标记。
+//
+// 两者同一个预算量级（各自缺省 256KB、上限 1MB）：列表 1000 条、聚合 100 条带上
+// 就是几十到几百 MB，而这两列在原表格里根本不显示。粘性那组（sticky_* / msg_*）
+// **保留**——毎条约 260 字节（会话键截断 200B + 两个 12 hex 摘要 + 几个短串），
+// 1000 条才 260KB，而且「粘性」列与粘性会话/时间线就是靠它们渲染的。
+//
 // 入参是 ReadArchive / Snapshot 返回的副本，原地改不会影响归档与内存环。
-func stripResponseBodies(rows []reqlog.Event) {
+func stripEventBodies(rows []reqlog.Event) {
 	for i := range rows {
+		if len(rows[i].Context) > 0 {
+			rows[i].HasContext = true
+			rows[i].Context = nil
+		}
 		if rows[i].Response != "" {
 			rows[i].HasResponse = true
 			rows[i].Response = ""
@@ -710,9 +719,9 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []reqlog.Event{}
 	}
-	// 列表不带回包正文：单条最大几百 KB，1000 条就是几百 MB 的 JSON（面板每开一次
-	// 日志都要传一遍）。只留 has_response 标记，点行时用 request_detail 取当期这一条。
-	stripResponseBodies(rows)
+	// 列表不带正文（上下文 + 回包各最大几百 KB，1000 条就是几百 MB 的 JSON）：
+	// 只留 has_context / has_response 标记，点行时用 request_detail 取当期这一条。
+	stripEventBodies(rows)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "limit": limit})
 }
 
@@ -814,9 +823,9 @@ func (p *Panel) stickyTimeline(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []reqlog.Event{}
 	}
-	// 时间线只展开请求上下文（见 renderStickyTimeline），不展示回包正文；正文
-	// 仍可通过事件日志点行取详情，这里不必为 1000 条各传一份。
-	stripResponseBodies(rows)
+	// 时间线只显示消息形状（sticky_* / msg_*），上下文正文按需取：为 1000 条各带
+	// 一份 256KB 的 messages 没有意义，点开哪一行才取哪一行（见 renderStickyTimeline）。
+	stripEventBodies(rows)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "key": key, "limit": limit})
 }
 

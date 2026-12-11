@@ -141,6 +141,10 @@ type Event struct {
 	// 由 logging.request_archive_context 决定是否填充（缺省关，空则省略）。
 	// 这是用户数据：默认不开，开了等于把提示词落到 state 目录的归档文件里。
 	Context json.RawMessage `json:"context,omitempty"`
+	// HasContext 面板**列表**用的派生标记（与 HasResponse 同口径）：上下文正文
+	// 与回包同一个量级（单条默认 256KB、上限 1MB），列表只报「这条有上下文可看」，
+	// 点行时按 RequestID 取详情。只在列表副本上赋值，不落盘。
+	HasContext bool `json:"has_context,omitempty"`
 
 	// ── 响应回包（面板「请求事件日志 → 响应内容」）───────────────────────
 	// 记录的是**客户端实际收到的那段回包原文**：非流式 = 响应 JSON，流式 = SSE

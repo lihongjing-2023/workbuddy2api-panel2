@@ -6243,7 +6243,9 @@ function deriveEventExecutor(ua) {
  *   - 流式：逐帧解析，汇总出 思考 / 回复 / 工具调用 / usage，再给「逐帧时间线」；
  *   - 非流式：直接按结构读（chat completions / responses / messages / 出图）；
  *   - 认不出的结构：原文兜底，绝不因为解析失败就把内容藏起来。
- * 列表不带回包正文（一条最大几百 KB），点行时按 request_id 取详情接口。
+ * 列表里的两条正文（会话上下文、响应回包）都在服务端被剥掉了：它们单条可达
+ * 几百 KB，1000 条会撑爆一次列表请求。点行时按 request_id 取一次详情，两个页签
+ * 共用这一份数据；粘性那组小字段（sticky_* / msg_*）仍随列表下发。
  */
 let evDetailRow = null;      // 列表里那条精简事件
 let evDetailFull = null;     // request_detail 返回的完整事件（含 context / response）
@@ -6292,16 +6294,15 @@ function evRenderDetail() {
   }
   const full = evDetailFull || {};
   const row = evDetailRow || {};
+  const loading = '<div class="ev-ctx-empty">正在读取' + (evDetailTab === 'resp' ? '响应' : '请求上下文') + '…</div>';
   let html;
-  if (evDetailTab === 'resp') {
-    if (evDetailLoading) {
-      html = '<div class="ev-ctx-empty">正在读取响应…</div>';
-    } else if (evDetailErr) {
-      html = '<div class="ev-ctx-empty ev-ctx-warn">读取响应失败：' + esc(evDetailErr) +
-        '（列表不带回包正文，这条可能已随日志轮转/清空）</div>';
-    } else {
-      html = evRenderResponse(full);
-    }
+  if (evDetailLoading) {
+    html = loading;
+  } else if (evDetailErr) {
+    html = '<div class="ev-ctx-empty ev-ctx-warn">读取' + (evDetailTab === 'resp' ? '响应' : '请求上下文') +
+      '失败：' + esc(evDetailErr) + '（列表不带正文，这条可能已随日志轮转/清空）</div>';
+  } else if (evDetailTab === 'resp') {
+    html = evRenderResponse(full);
   } else {
     html = renderEventContext(full.context || row.context);
   }
@@ -8598,7 +8599,7 @@ function renderStickyTimeline() {
         : '<span class="tag-badge tag-success">成功</span>');
     const model = e.model_eff && e.model_eff !== e.model ? (e.model || '-') + '→' + e.model_eff : (e.model || '-');
     const tr = '<tr data-tl="' + i + '" title="' +
-      (e.context ? '点击展开/收起本次请求的上下文' : '本次请求没有记录上下文（在「配置 → 日志」打开「记录请求上下文」后新产生的请求才有）') + '">' +
+      (e.has_context || e.request_id ? '点击展开/收起本次请求的上下文' : '本次请求没有记录上下文（在「配置 → 日志」打开「记录请求上下文」后新产生的请求才有）') + '">' +
       '<td class="mono">' + (i + 1) + '</td>' +
       '<td class="mono">' + esc(stickyTimeStr(e.time)) + '</td>' +
       '<td>' + stickyTag(e.sticky_state) + (e.sticky_uid ? '<div class="sticky-sub">uid ' + esc(e.sticky_uid) + '</div>' : '') + '</td>' +
@@ -8623,7 +8624,8 @@ function renderStickyTimeline() {
 
 // 时间线行点击：展开/收起本次请求的上下文（开了「记录请求上下文」才有正文）。
 // 不用 evCtxVeil：它与 stickyVeil 同级 z-index 且在 DOM 里更靠前，会被时间线弹窗盖住。
-if ($('stickyTimelineBody')) $('stickyTimelineBody').onclick = ev => {
+// 上下文正文不在时间线数据里（1000 条 × 256KB 没有意义），展开时才按 request_id 单取。
+if ($('stickyTimelineBody')) $('stickyTimelineBody').onclick = async ev => {
   const tr = ev.target.closest('tr[data-tl]');
   if (!tr) return;
   const e = stickyTimelineRows[Number(tr.dataset.tl)];
@@ -8632,8 +8634,23 @@ if ($('stickyTimelineBody')) $('stickyTimelineBody').onclick = ev => {
   if (next && next.classList.contains('sticky-tl-detail')) { next.remove(); return; }
   const d = document.createElement('tr');
   d.className = 'sticky-tl-detail';
-  d.innerHTML = '<td colspan="9">' + renderEventContext(e.context) + '</td>';
+  d.innerHTML = '<td colspan="9"><div class="ev-ctx-empty">正在读取请求上下文…</div></td>';
   tr.after(d);
+  try {
+    let ctx = e.context;
+    if (!ctx && e.request_id) {
+      const ms = e.time ? Date.parse(e.time) : 0;
+      const q = 'id=' + encodeURIComponent(e.request_id) + (ms ? '&t=' + Math.floor(ms / 1000) : '');
+      const res = await api('request_detail?' + q);
+      if (!d.isConnected) return; // 期间用户把这一行收起/关掉了
+      ctx = (res && res.entry && res.entry.context) || null;
+    }
+    d.innerHTML = '<td colspan="9">' + renderEventContext(ctx) + '</td>';
+  } catch (err) {
+    if (!d.isConnected) return;
+    d.innerHTML = '<td colspan="9"><div class="ev-ctx-empty ev-ctx-warn">读取上下文失败：' +
+      esc(err.message || String(err)) + '</div></td>';
+  }
 };
 
 /* 事件绑定同样放在本块末尾（切片跑 node 的原因见块首注释）。 */
