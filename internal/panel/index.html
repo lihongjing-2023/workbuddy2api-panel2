@@ -24,6 +24,12 @@
   --ink: #f1f5f9;
   --ink-2: #94a3b8;
   --ink-3: #64748b;
+  /* 余额趋势的账号身份色板（8 槽，槽 0 复用 --accent）。色相与对比度口径见
+     app.js 的 BH_COLORS 注释——那里是判据，这里只管两套主题各给一份值。
+     两套缺一不可：var() 引用未定义变量会静默回落，六条曲线会画成同一个颜色，
+     控制台连报错都没有（issue #347）。 */
+  --bh-1: #f0e070; --bh-2: #a7fa70; --bh-3: #70fa93; --bh-4: #70e1fa;
+  --bh-5: #9a8cf5; --bh-6: #ee70fa; --bh-7: #fa7097;
   --accent: #60a5fa;
   --accent-ink: #081226;
   --accent-soft: rgba(96, 165, 250, .14);
@@ -38,6 +44,7 @@
   --bad: #f87171;
   --bad-soft: rgba(248, 113, 113, .13);
   --err: #f87171;
+  --heat-gray: #94a3b8;
   --shadow: 0 1px 2px rgba(0,0,0,.35), 0 10px 28px -14px rgba(0,0,0,.65);
   --radius: 12px;
   --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
@@ -53,6 +60,9 @@
   --ink: #0f172a;
   --ink-2: #475569;
   --ink-3: #64748b;
+  /* 同 :root，浅底用 700 系压明度，否则黄绿系在白底上对比度不够。 */
+  --bh-1: #7d7900; --bh-2: #368700; --bh-3: #008a23; --bh-4: #00819e;
+  --bh-5: #1600bf; --bh-6: #af00bf; --bh-7: #bf0036;
   --accent: #2563eb;
   --accent-ink: #ffffff;
   --accent-soft: rgba(37, 99, 235, .095);
@@ -67,6 +77,7 @@
   --bad: #dc2626;
   --bad-soft: rgba(220, 38, 38, .095);
   --err: #dc2626;
+  --heat-gray: #64748b;
   --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px -12px rgba(15, 23, 42, .09);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -105,7 +116,7 @@ body {
   padding: 1px 7px; border-radius: 999px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
 }
-.brand-version { display: flex; align-items: center; gap: 6px; min-height: 22px; min-width: 0; padding-left: 38px; }
+.brand-version { display: flex; align-items: center; gap: 6px; min-height: 22px; min-width: 0; padding-left: 38px; white-space: nowrap; overflow: hidden; }
 .version-update {
   appearance: none; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
   border-radius: 999px; background: var(--warn-soft); color: var(--warn);
@@ -115,10 +126,11 @@ body {
 .update-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 12px; }
 #updateNote { overflow-wrap: anywhere; min-width: 0; }
 
-.nav ul { list-style: none; padding: 10px 10px 12px; flex: 1; overflow-y: auto; }
+.nav ul { list-style: none; padding: 10px 10px 12px; flex: 1; overflow-y: auto; overflow-x: hidden; }
 .nav .nav-sec {
   padding: 12px 10px 5px; font-size: 10.5px; font-weight: 650;
   letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3);
+  white-space: nowrap; overflow: hidden;
 }
 .nav .nav-sec:first-child { padding-top: 2px; }
 .nav a {
@@ -126,6 +138,7 @@ body {
   padding: 7.5px 11px; margin-bottom: 2px;
   color: var(--ink-2); text-decoration: none; border-radius: 8px; font-size: 13px; font-weight: 500;
   transition: background .14s ease, color .14s ease;
+  white-space: nowrap; overflow: hidden;
 }
 .nav a:hover { background: var(--surface-2); color: var(--ink); }
 .nav a.on {
@@ -139,12 +152,62 @@ body {
 .nav .sig {
   margin: 0 10px 10px; padding: 10px 12px; border: 1px solid var(--line-soft);
   border-radius: 10px; background: var(--surface-2); font-size: 11.5px; color: var(--ink-3);
+  white-space: nowrap; overflow: hidden;
 }
 .nav .sig .row { display: flex; align-items: center; gap: 7px; }
 .nav .sig .row:first-child { color: var(--ink-2); font-weight: 550; }
 .nav .sig .row.sig-meta { justify-content: space-between; gap: 6px; margin-top: 5px; }
 #navVer { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #navRedis { flex: none; white-space: nowrap; }
+
+/* 侧栏收起（桌面图标栏）：只在 ≥761px 生效，移动端抽屉规则保持原样 */
+.brand-top .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-collapse {
+  flex: none; width: 26px; height: 26px; padding: 0; display: inline-flex;
+  align-items: center; justify-content: center; border-radius: 7px;
+  background: transparent; border-color: var(--line); color: var(--ink-3);
+}
+.nav-collapse:hover:not(:disabled) { color: var(--ink); background: var(--surface-2); }
+.nav-collapse svg { width: 14px; height: 14px; transition: transform .18s ease; }
+@media (min-width: 761px) {
+  /* 动画性能：不再过渡 grid-template-columns（每帧重算两条轨道 + 整页重排），
+     改成 flex 里直接过渡 .nav 的 width；.main 用 flex:1 吃剩余宽度。
+     过渡期间临时关掉顶栏 backdrop-filter 与主区径向渐变，避免每帧
+     重算模糊/整页背景重绘（见 html.nav-animating，由 app.js 在点击后加 ~200ms）。 */
+  .shell { display: flex; }
+  .nav {
+    flex: 0 0 auto; width: 228px;
+    transition: width .15s ease;
+    contain: layout paint style;
+  }
+  html.nav-collapsed .nav { width: 64px; }
+  .main { flex: 1 1 0; }
+  html.nav-animating .topbar {
+    background: var(--surface);
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+  }
+  html.nav-animating .main { background-image: none; }
+  html.nav-collapsed .brand { padding: 14px 8px 10px; }
+  html.nav-collapsed .brand-top { flex-direction: column; gap: 8px; }
+  html.nav-collapsed .brand .name,
+  html.nav-collapsed .brand-version { display: none; }
+  html.nav-collapsed .nav-collapse svg { transform: rotate(180deg); }
+  html.nav-collapsed .nav ul { padding: 8px 6px 12px; }
+  html.nav-collapsed .nav .nav-sec {
+    padding: 0; margin: 8px 10px; height: 1px; overflow: hidden;
+    font-size: 0; line-height: 0; letter-spacing: 0; background: var(--line-soft);
+  }
+  html.nav-collapsed .nav .nav-sec:first-child { margin-top: 2px; }
+  html.nav-collapsed .nav a {
+    justify-content: center; gap: 0; padding: 9px 0; font-size: 0;
+  }
+  html.nav-collapsed .nav a svg { width: 17px; height: 17px; opacity: .9; }
+  html.nav-collapsed .nav a.on::before { top: 7px; bottom: 7px; }
+  html.nav-collapsed .nav .sig { margin: 0 8px 10px; padding: 10px 0; }
+  html.nav-collapsed .nav .sig .row:first-child { justify-content: center; gap: 0; }
+  html.nav-collapsed .nav .sig .row:first-child > span:not(.pulse),
+  html.nav-collapsed .nav .sig .sig-meta { display: none; }
+}
 
 /* 日志频道筛选 chips */
 .chips { display: inline-flex; gap: 4px; align-items: center; }
@@ -234,33 +297,38 @@ body {
 .view[hidden] { display: none; }
 
 /* ── 控件 ─────────────────────────────────────────────────────────── */
-button {
+button, a.icon {
   font: inherit; color: var(--ink); background: var(--surface-2);
   border: 1px solid var(--line); border-radius: 8px; padding: 7px 13px; cursor: pointer;
   transition: border-color .14s, background .14s, transform .08s, box-shadow .14s;
 }
-button:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); }
-button:active:not(:disabled) { transform: translateY(.5px); }
+button:hover:not(:disabled), a.icon:hover { border-color: var(--accent); background: var(--surface); }
+button:active:not(:disabled), a.icon:active { transform: translateY(.5px); }
 button:disabled { opacity: .48; cursor: default; }
 button.primary {
   background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600;
   box-shadow: 0 2px 10px -4px color-mix(in srgb, var(--accent) 60%, transparent);
 }
 button.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
-button.ghost { background: transparent; border-color: var(--line); }
+button.ghost, a.ghost { background: transparent; border-color: var(--line); }
 button.danger { color: var(--bad); }
 button.danger:hover:not(:disabled) { border-color: var(--bad); background: var(--bad-soft); }
 button.xs, select.xs {
   height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 6px;
 }
 select.xs { width: auto; cursor: pointer; }
-button.icon { padding: 7px 9px; min-width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; }
+button.icon, a.icon { padding: 7px 9px; min-width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; text-decoration: none; }
 input, select {
   font: inherit; color: var(--ink); background: var(--surface-2);
   border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px; width: 100%;
   transition: border-color .14s, box-shadow .14s;
 }
-input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+textarea {
+  font: inherit; color: var(--ink); background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px; width: 100%;
+  resize: vertical; transition: border-color .14s, box-shadow .14s;
+}
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 input.invalid { border-color: var(--bad); background: var(--bad-soft); }
 input.invalid:focus { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 input[type=checkbox] { width: auto; accent-color: var(--accent); }
@@ -285,6 +353,8 @@ input[type=checkbox] { width: auto; accent-color: var(--accent); }
 .proxy-table .proxy-address { max-width: 260px; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
 .proxy-table .proxy-error { max-width: 230px; overflow-wrap: anywhere; color: var(--ink-2); font-size: 12px; }
 .proxy-table .proxy-name { max-width: 180px; overflow-wrap: anywhere; }
+.proxy-group-head td { background: var(--surface-2); padding-top: 9px; padding-bottom: 9px; border-top: 1px solid var(--line); }
+.proxy-group-head .note { margin-left: 8px; }
 .proxy-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 14px 18px 0; }
 @media (max-width: 700px) { .proxy-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 420px) { .proxy-fields { grid-template-columns: minmax(0, 1fr); } }
@@ -426,6 +496,13 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .box > header select, .box > header input { width: auto; }
 .box .pad { padding: 18px; }
 
+/* 客户端接入页：片段用等宽预格式块，横向滚动不折行（折行会让 JSON 看着像坏了）。 */
+.ac-pre {
+  font: 12.5px/1.6 var(--mono); background: var(--surface-2); border: 1px solid var(--line-soft);
+  border-radius: var(--radius); padding: 12px 14px; overflow: auto; white-space: pre;
+  max-height: 320px; user-select: text;
+}
+
 /* ── 账号表 ───────────────────────────────────────────────────────── */
 .tbl-wrap { overflow-x: auto; }
 .acc { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 640px; }
@@ -444,6 +521,12 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .acc tbody tr.off .mark i { background: var(--bad); }
 .acc.md .mark { display: none; }
 .acc .c-acts { width: 1px; white-space: nowrap; }
+/* 账号池多选列与选择条：只限账号池这张表——table.acc 还被模型规则 / 模型限制 / 代理表复用。
+   .sel-bar 平时带 hidden，而 display:flex 会盖掉 UA 的 display:none，所以显式再关一次。 */
+#view-accounts .acc .sel { width: 30px; min-width: 30px; padding: 0 0 0 12px; text-align: center; }
+#view-accounts .acc tbody tr.sel-on { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+#view-accounts .sel-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px 0; }
+#view-accounts .sel-bar[hidden] { display: none; }
 .acc .efs { min-width: 150px; }
 .acc .efs .tag { margin: 1px 0; }
 .acc.md { min-width: 700px; }
@@ -468,6 +551,16 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .who .id { font-family: var(--mono); font-size: 11px; color: var(--ink-3); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc.md .who .nm { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .acc.md .who .nm .mid { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.acc.md .who .nm .mid-copy {
+  position: relative;
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: var(--ink-3); cursor: pointer;
+}
+/* 命中区外扩到 28×28：左右各 3px 落在 .nm 的 6px gap 里，不遮挡模型 ID 文本。 */
+.acc.md .who .nm .mid-copy::after { content: ''; position: absolute; inset: -3px; }
+.acc.md .who .nm .mid-copy:hover { color: var(--accent); background: var(--accent-soft); }
+.acc.md .who .nm .mid-copy svg { width: 14px; height: 14px; display: block; }
 .realm-tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font: 600 10px/1.2 var(--sans); color: var(--global); background: var(--global-soft); border: 1px solid color-mix(in srgb, var(--global) 28%, transparent); white-space: nowrap; vertical-align: middle; }
 .realm-row { display: flex; align-items: center; gap: 14px; padding: 4px 0 10px; }
 .realm-opt { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
@@ -615,6 +708,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 @media (max-width: 760px) {
   .shell { grid-template-columns: 1fr; }
   #btnNav { display: inline-flex; align-items: center; justify-content: center; }
+  .nav-collapse { display: none; }
   .nav-scrim { display: block; position: fixed; inset: 0; background: rgba(6,8,13,.62); opacity: 0; pointer-events: none; transition: opacity .25s; z-index: 65; }
   .nav-scrim.on { opacity: 1; pointer-events: auto; }
   .nav {
@@ -630,7 +724,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .nav .sig .row { white-space: nowrap; }
   body.nav-open { overflow: hidden; }
   .topbar { flex-wrap: wrap; gap: 8px 8px; padding: 10px 14px; }
-  .topbar button { padding: 7px 9px; }
+  .topbar button, .topbar a.icon { padding: 7px 9px; }
   .topbar h2, .topbar .sep, .topbar .meta { white-space: nowrap; }
   .topbar .grow { display: none; }
   .view { padding: 14px 12px 60px; }
@@ -689,6 +783,51 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     background: var(--line); margin-top: 7px; }
   .kpi .kbar i { display: block; height: 100%; min-width: 2px; }
 
+  .uschart { border: 1px solid var(--line-soft); border-radius: 10px; overflow: hidden;
+    background: var(--surface-2); }
+  .uschart-hd { display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+    border-bottom: 1px solid var(--line-soft); font-size: 12px; }
+  /* 图例里的账号名：超长名（如「汪羽杰（工作相关内容不要发v）」）会挤压整个卡头，
+   按 12em 截断 + 省略号，完整名放 title 悬浮可见。 */
+.uschart-hd .legend .lg-name { display: inline-block; max-width: 12em; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.uschart-hd .lb { color: var(--ink-2); font-weight: 600; }
+  .uschart-hd .legend { color: var(--ink-3); font-size: 11.5px; display: flex; align-items: center; gap: 6px; }
+  .uschart-hd .legend .sep { width: 1px; height: 11px; background: var(--line); margin: 0 3px; }
+  .uschart-hd .sw { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .uschart-hd .sw-p { background: var(--accent); }
+  .uschart-hd .sw-c { background: var(--ok); }
+  .uschart-hd .sw-hit { background: color-mix(in srgb, var(--accent) 45%, #8899aa); }
+  .uschart-hd .sw-spd { background: var(--accent); }
+  /* 均值是虚线参考线：色块用同色虚纹，和实线的「缓存命中率」一眼可分。 */
+  .uschart-hd .sw-t { background: repeating-linear-gradient(90deg, var(--warn) 0 4px, transparent 4px 6px); }
+  /* 缓存命中率曲线（右轴 50-100%，截断轴）：折线 + 每个数据点一个小圆点。 */
+  /* 命中率线：从 --warn（高明度橙）改为低饱和冷色。
+     为什么改：橙色在深色背景上是显著性最高的色相，加上每秒级采样形成密集垂直线段，
+     会形成「栅栏」切断蓝柱、抢走注意力 —— 主数据（token 柱）反而退到背景。
+     改成淡青/灰蓝后，它是「背景参考信息」而不是竞争焦点。
+     点半径同步缩小（2→1.4）：1682 个点铺满画布时，点太大就糊成色块。 */
+  .uschart-body .hitline { fill: none; stroke: color-mix(in srgb, var(--accent) 45%, #8899aa); stroke-width: 1; opacity: .75; }
+  .uschart-body .hitdot { fill: color-mix(in srgb, var(--accent) 45%, #8899aa); opacity: .55; }
+  /* 吐字速率折线：独立一张图，主色实线 + 小圆点（悬停看该桶明细）。 */
+  .uschart-body .speedline { fill: none; stroke: var(--accent); stroke-width: 1.8; opacity: .9; }
+  .uschart-body .speeddot { fill: var(--accent); opacity: .85; }
+  /* 空档虚线：该小时无非流式速率样本，只连端点、不冒充实测值。 */
+  .uschart-body .speedgap { stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 3 3; opacity: .4; }
+  .uschart-body { padding: 8px 10px 4px; }
+  .uschart-body svg { display: block; width: 100%; height: auto; }
+  .uschart-body .ax { stroke: var(--line); stroke-width: 1; }
+  .uschart-body .gl { stroke: var(--line-soft); stroke-width: 1; stroke-dasharray: 2 3; opacity: .75; }
+  .uschart-body .avg { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 4 4; opacity: .55; }
+  .uschart-body .tk { fill: var(--ink-3); font: 10px var(--mono); }
+  .uschart-body .tk-avg { fill: var(--warn); font: 10px var(--mono); opacity: .9; }
+  .uschart-body .tk-peak { fill: var(--ink-2); font: 600 10px var(--mono); }
+  .uschart-body rect.usbar { transition: opacity .12s; }
+  .uschart-body rect.usbar:hover { opacity: .78; }
+  .uschart-body .us-empty { padding: 30px 0; text-align: center; color: var(--ink-3); font-size: 12.5px; }
+
+  /* 用量表内的 prompt/completion 占比条。用 .us-mix 而不是复用账号池的 .bar：
+     全局 .bar 是块级容器（积分条），同优先级下会互相覆盖（v1.9.0 回归）。 */
   .us-mix { display: flex; height: 3px; border-radius: 2px; overflow: hidden;
     background: var(--line); margin-top: 5px; min-width: 60px; }
   .us-mix i { display: block; height: 100%; }
@@ -711,37 +850,66 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .pk-sub th, .pk-sub td { padding: 6px 10px; border-bottom: 1px solid var(--line-soft); text-align: left; }
   .pk-sub th { font-size: 11px; color: var(--ink-3); font-weight: 600; }
   .pk-sub tr:last-child td { border-bottom: none; }
-  .pk-expiry-chart { max-height: 260px; overflow-y: auto; overflow-x: hidden;
-    scrollbar-gutter: stable; scrollbar-width: thin; padding-right: 10px;
-    overscroll-behavior: contain; }
-  .pk-expiry-hdr { display: grid; grid-template-columns: 64px minmax(80px, 1fr) 72px;
-    align-items: center; gap: 9px; margin-bottom: 4px; color: var(--ink-3); font-size: 11px; }
-  .pk-expiry-hdr > b { text-align: right; font-weight: 600; }
-  .pk-expiry-row { display: block; padding-right: 2px; }
-  .pk-expiry-row > summary { display: grid; grid-template-columns: 64px minmax(80px, 1fr) 72px;
-    align-items: center; gap: 9px; min-height: 30px; cursor: pointer; list-style: none; outline-offset: 2px; }
-  .pk-expiry-row > summary::-webkit-details-marker { display: none; }
-  .pk-expiry-row > summary > span { color: var(--ink-3); font-size: 11.5px; }
-  .pk-expiry-row > summary > b { text-align: right; font: 600 11.5px var(--mono);
-    font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .pk-expiry-detail { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 7px 6px;
-    padding-left: 8px; border-left: 2px solid var(--line-soft); }
-  .pk-expiry-detail > div { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-2); }
-  .pk-expiry-detail i { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 8px; }
-  .pk-expiry-detail b { font: 600 11.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); }
-  .pk-expiry-detail span { color: var(--ink-3); }
-  .pk-expiry-track { display: flex; align-items: stretch; gap: 2px; height: 9px;
-    border-radius: 5px; background: var(--surface-2); overflow: hidden; }
-  .pk-expiry-seg { display: block; min-width: 3px; height: 100%; cursor: default;
-    background: var(--seg-color, var(--accent)); transition: filter .15s, transform .15s; }
-  .pk-expiry-seg:hover { filter: brightness(1.12); transform: scaleY(1.35); }
-  .pk-expiry-legend { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 8px;
-    color: var(--ink-3); font-size: 11px; }
-  .pk-expiry-legend span { display: inline-flex; align-items: center; gap: 5px; }
-  .pk-expiry-legend i { width: 9px; height: 9px; border-radius: 3px; flex: 0 0 9px; }
-  .pk-expiry-foot { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line-soft);
-    color: var(--ink-3); font-size: 11px; }
   .pk-expiry-empty { padding: 22px 0; text-align: center; color: var(--ink-3); font-size: 12px; }
+  /* 到期分布：账号 × 剩余天数矩阵。行 = 账号，列 = 剩余天数，格子 = 到期积分。 */
+  .pk-mx-wrap { max-height: 420px; overflow: auto; border: 1px solid var(--line-soft);
+    border-radius: 10px; background: var(--surface-2); overscroll-behavior: contain; }
+  table.pk-mx { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 11.5px; }
+  .pk-mx th, .pk-mx td { padding: 5px 8px; border-bottom: 1px solid var(--line-soft);
+    text-align: center; white-space: nowrap; }
+  .pk-mx thead th { color: var(--ink-3); font: 600 11px var(--mono); background: var(--surface-2); }
+  .pk-mx thead th { position: sticky; top: 0; z-index: 1; }
+  .pk-mx thead th.mx-group { color: var(--ink-2); font: 600 11px var(--sans); letter-spacing: .02em;
+    border-bottom-color: var(--line); }
+  .pk-mx tbody tr[data-uid]:hover { background: color-mix(in srgb, var(--surface) 70%, transparent); }
+  .pk-mx .mx-name { position: sticky; left: 0; z-index: 1; text-align: left; color: var(--ink-2);
+    font-weight: 550; max-width: 190px; overflow: hidden; text-overflow: ellipsis;
+    background: var(--surface-2); }
+  .pk-mx thead th.mx-name { z-index: 2; }
+  .pk-mx .mx-name i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; margin-right: 6px; }
+  .pk-mx td.mx-cell { font-variant-numeric: tabular-nums; color: var(--ink); cursor: default; }
+  .pk-mx td.mx-zero { color: var(--ink-3); }
+  .pk-mx .mx-sum { font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums;
+    border-left: 1px solid var(--line); }
+  .pk-mx tfoot th, .pk-mx tfoot td { border-top: 1px solid var(--line); border-bottom: none;
+    color: var(--ink-3); font-weight: 600; }
+  .pk-mx tfoot .mx-name { color: var(--ink-3); }
+  .pk-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; }
+  .pk-lg { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+    border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-2);
+    color: var(--ink-2); font: 500 11.5px var(--sans); cursor: pointer; }
+  .pk-lg:hover { border-color: var(--accent); color: var(--ink); }
+  .pk-lg i { width: 9px; height: 9px; border-radius: 3px; flex: 0 0 9px; }
+  .pk-lg.off { opacity: .42; border-style: dashed; }
+  .pk-lg.off span { text-decoration: line-through; }
+  .pk-lg-reset { border: 1px dashed var(--line); background: transparent; color: var(--ink-3);
+    border-radius: 8px; padding: 4px 9px; font: 500 11.5px var(--sans); cursor: pointer; }
+  .pk-lg-reset:hover { color: var(--accent); border-color: var(--accent); }
+  /* 高亮态：命中账号全亮，其余退到背景；无高亮时不做任何降权。 */
+  #pkExpiry.hl [data-uid] { opacity: .14; }
+  #pkExpiry.hl [data-uid].on { opacity: 1; }
+  #pkExpiry [data-uid] { transition: opacity .12s; }
+  .pk-tip { position: fixed; z-index: 60; max-width: min(460px, calc(100vw - 24px)); pointer-events: none;
+    background: var(--raise); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 10px; box-shadow: var(--shadow); font-size: 11.5px; line-height: 1.55; }
+  .pk-tip .tip-h { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .pk-tip .tip-h i { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 8px; }
+  .pk-tip .tip-v { margin-top: 2px; font: 650 12.5px var(--mono); font-variant-numeric: tabular-nums; }
+  .pk-tip .tip-s { color: var(--ink-3); font-size: 11px; overflow-wrap: anywhere; }
+  .pk-tip .tip-list { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line-soft);
+    display: flex; flex-direction: column; gap: 2px; font-size: 11px; }
+  .pk-tip .tip-row { display: flex; align-items: baseline; gap: 8px; }
+  .pk-tip .tip-row b { flex: 0 0 var(--tip-num-w, 2ch); text-align: right; font: 650 11px var(--mono); font-variant-numeric: tabular-nums; }
+  .pk-tip .tip-row .tip-src { flex: 1 1 auto; min-width: 0; color: var(--ink-3); overflow-wrap: anywhere; }
+  .pk-tip .tip-row .tip-at { flex: 0 0 auto; text-align: right; white-space: nowrap; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .pk-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .pk-pill { display: inline-flex; align-items: baseline; gap: 6px; padding: 5px 10px;
+    border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-2);
+    color: var(--ink-3); font-size: 11.5px; white-space: nowrap; }
+  .pk-pill b { color: var(--ink); font: 650 12.5px var(--mono); font-variant-numeric: tabular-nums; }
+  .pk-pill.warn b { color: var(--warn); }
+  .pk-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line-soft);
+    color: var(--ink-3); font-size: 11px; }
   .pk-group-summary td { padding: 7px 12px; background: var(--surface-2); }
   .pk-group-toggle { width: 100%; padding: 4px 0; border: 0; background: transparent;
     color: var(--ink-2); text-align: left; }
@@ -810,9 +978,33 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .acc.req .muted { color: var(--ink-3); }
   .acc.req tr.lv-e td { color: var(--bad); }
   .acc.req tr.lv-w td { color: var(--warn); }
-  .acc.req tr.is-read td { opacity: .45; }
+  .acc.req tr.is-acked td { opacity: .45; }
   .acc.req td.sample { max-width: 380px; overflow: hidden; text-overflow: ellipsis; }
   .src-off { color: var(--warn); }
+  /* 错误汇总：窗口概览、筛选条、分组行/明细行、迷你分布条 */
+  .errsum { min-width: 1320px; }
+  .err-overview { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px 0; }
+  .err-stat { display: inline-flex; align-items: baseline; gap: 5px; padding: 4px 10px; border: 1px solid var(--line);
+    border-radius: 999px; font-size: 12px; color: var(--ink-2); background: var(--surface-2); }
+  .err-stat b { font-size: 14px; font-variant-numeric: tabular-nums; }
+  .err-stat.bad b { color: var(--bad); }
+  .err-stat.warn b { color: var(--warn); }
+  .err-stat.ok b { color: var(--ok); }
+  .err-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; }
+  .err-search { flex: 1 1 180px; min-width: 140px; }
+  .err-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-2); }
+  .err-ops { white-space: nowrap; }
+  .err-ops .xs { margin-right: 4px; }
+  .err-tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px;
+    border: 1px solid var(--line); color: var(--ink-3); }
+  .err-tag.on { color: var(--bad); border-color: var(--bad); }
+  .err-tag.ok { color: var(--ok); border-color: var(--ok); }
+  .err-spark { display: inline-flex; align-items: flex-end; gap: 1px; height: 18px; width: 72px; }
+  .err-spark i { flex: 1; min-height: 1px; background: var(--accent); opacity: .65; border-radius: 1px 1px 0 0; }
+  .err-detail td:first-child { border-left: 2px solid var(--line); }
+  .err-empty { color: var(--ink-3); }
+  .err-info { padding: 0 14px 12px; }
+  .err-info summary { cursor: pointer; font-size: 12.5px; color: var(--ink-2); padding: 8px 0; }
 
   /* ── 账号备注 ──────────────────────────────────────────────────── */
   .rm-ghost { color: var(--ink-3); font-weight: 400; margin-left: .35em; }
@@ -971,10 +1163,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
    （第 4 列「操作」曾因此整列消失，#309），列数变了这里也要跟着改。 */
 #view-modelrules .tbl-wrap { overflow-x: clip; }
 #view-modelrules table.acc { min-width: 0; table-layout: fixed; }
-#view-modelrules table.acc th:nth-child(1) { width: 38%; }
-#view-modelrules table.acc th:nth-child(2) { width: 12%; }
-#view-modelrules table.acc th:nth-child(3) { width: 32%; }
-#view-modelrules table.acc th:nth-child(4) { width: 18%; }
+#view-modelrules table.acc th:nth-child(1) { width: 24%; }
+#view-modelrules table.acc th:nth-child(2) { width: 20%; }
+#view-modelrules table.acc th:nth-child(3) { width: 11%; }
+#view-modelrules table.acc th:nth-child(4) { width: 9%; }
+#view-modelrules table.acc th:nth-child(5) { width: 17%; }
+#view-modelrules table.acc th:nth-child(6) { width: 19%; }
+/* 到期列头的 −/+ 与头部「自动」控件：沿用 xs 观感但再压一档，避免挤占固定列宽。 */
+#view-modelrules #mrExpHead button.xs { height: 20px; padding: 0 5px; font-size: 11px; margin: 0 2px; }
+#view-modelrules #mrAutoMode { height: 26px; padding: 0 6px; font-size: 12px; }
+#view-modelrules #mrExecBtn { height: 26px; padding: 0 9px; font-size: 12px; }
 
 #view-modelrules table.acc .who { min-width: 0; max-width: none; }
 #view-modelrules table.acc .who .nm,
@@ -1171,12 +1369,8 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
   .uschart-hd .sw { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
   .uschart-hd .sw-p { background: var(--accent); }
   .uschart-hd .sw-c { background: var(--ok); }
-  .uschart-hd .sw-hit { background: var(--warn); }
   /* 均值是虚线参考线：色块用同色虚纹，和实线的「缓存命中率」一眼可分。 */
   .uschart-hd .sw-t { background: repeating-linear-gradient(90deg, var(--warn) 0 4px, transparent 4px 6px); }
-  /* 缓存命中率曲线（右轴 0-100%）：折线 + 每个数据点一个圆点。 */
-  .uschart-body .hitline { fill: none; stroke: var(--warn); stroke-width: 1.6; }
-  .uschart-body .hitdot { fill: var(--warn); }
   .uschart-body { padding: 8px 10px 4px; }
   .uschart-body svg { display: block; width: 100%; height: auto; }
   .uschart-body .ax { stroke: var(--line); stroke-width: 1; }
@@ -1274,13 +1468,16 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
 </head>
 <body>
 <div class="shell">
-  <nav class="nav">
+  <nav class="nav" id="sideNav">
     <div class="brand">
       <div class="brand-top">
         <span class="brand-logo" aria-hidden="true">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 1.8 13.5 5v6L8 14.2 2.5 11V5z"/><path d="M5.5 6.8 8 8.3l2.5-1.5M8 8.3v3.1"/></svg>
         </span>
         <div class="name">WorkBuddy2API</div>
+        <button type="button" class="nav-collapse" id="btnNavCollapse" title="收起侧栏" aria-label="收起侧栏" aria-controls="sideNav" aria-expanded="true">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M9.8 3.8 5.6 8l4.2 4.2"/></svg>
+        </button>
       </div>
       <div class="brand-version">
         <div class="sub" id="navSub">v-</div>
@@ -1289,42 +1486,45 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
     </div>
     <ul>
       <li class="nav-sec">概览与资源</li>
-      <li><a href="#accounts" data-view="accounts" class="on">
+      <li><a href="#accounts" data-view="accounts" class="on" title="账号池">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="5.5" r="2.6"/><path d="M2.8 13.5c.6-2.6 2.7-4 5.2-4s4.6 1.4 5.2 4"/></svg>
         账号池</a></li>
-      <li><a href="#usage" data-view="usage">
+      <li><a href="#usage" data-view="usage" title="用量">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 13.5h12"/><path d="M4.5 13.5V8.2M8 13.5V3.5M11.5 13.5v-3"/></svg>
         用量</a></li>
-      <li><a href="#packages" data-view="packages">
+      <li><a href="#packages" data-view="packages" title="积分构成">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.2 5.4 8 2.5l5.8 2.9v5.2L8 13.5l-5.8-2.9z"/><path d="M2.2 5.4 8 8.3l5.8-2.9M8 8.3v5.2"/></svg>
         积分构成</a></li>
-      <li><a href="#balhist" data-view="balhist">
+      <li><a href="#balhist" data-view="balhist" title="余额趋势">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 11.5 6 8l3 2.2 4.5-5.7"/><path d="M2.5 13.5h11"/></svg>
         余额趋势</a></li>
-      <li><a href="#taskscenter" data-view="taskscenter">
+      <li><a href="#taskscenter" data-view="taskscenter" title="任务中心">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/><path d="M5.5 8.2 7.2 9.9l3.3-3.6"/></svg>
         任务中心</a></li>
       <li class="nav-sec">模型与路由</li>
-      <li><a href="#models" data-view="models">
+      <li><a href="#models" data-view="models" title="模型与档位">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="5" height="5" rx="1.2"/><rect x="9" y="2.5" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><path d="M9.5 11.5h4M11.5 9.5v4"/></svg>
         模型与档位</a></li>
-      <li><a href="#modelrules" data-view="modelrules">
+      <li><a href="#modelrules" data-view="modelrules" title="模型规则">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.9 13 4v4.3c0 3-2 5.6-5 6.4-3-.8-5-3.4-5-6.4V4z"/><path d="M5.7 8.1 7.3 9.7l3-3.2"/></svg>
         模型规则</a></li>
-      <li><a href="#modellimits" data-view="modellimits">
+      <li><a href="#modellimits" data-view="modellimits" title="模型限流映射">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 5.5h11M2.5 10.5h11"/><circle cx="5.5" cy="5.5" r="1.9"/><circle cx="10.5" cy="10.5" r="1.9"/></svg>
         模型限流映射</a></li>
-      <li><a href="#quotascan" data-view="quotascan">
+      <li><a href="#quotascan" data-view="quotascan" title="额度扫描">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.6"/><path d="M8 4.6V8l2.6 1.6"/></svg>
         额度扫描</a></li>
-      <li><a href="#proxies" data-view="proxies">
+      <li><a href="#proxies" data-view="proxies" title="代理池">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-4h14v4M12 12V8"/></svg>
         代理池</a></li>
       <li class="nav-sec">监控与配置</li>
-      <li><a href="#logs" data-view="logs">
+      <li><a href="#logs" data-view="logs" title="运行日志">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="12" height="12" rx="2.5"/><path d="M5 5.5h6M5 8h6M5 10.5h3.5"/></svg>
         运行日志</a></li>
-      <li><a href="#config" data-view="config">
+      <li><a href="#agents" data-view="agents" title="客户端接入">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="4.6" r="2.1"/><path d="M3.8 13.4c0-2.2 1.9-3.6 4.2-3.6s4.2 1.4 4.2 3.6"/></svg>
+        客户端接入</a></li>
+      <li><a href="#config" data-view="config" title="配置">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
     </ul>
@@ -1344,7 +1544,11 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       <span class="sep">/</span>
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
-      <button class="icon ghost" id="btnTheme" title="切换明暗（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
+      <a class="icon ghost" id="btnGitHub" href="https://github.com/misakano7545/workbuddy2api-panel"
+         target="_blank" rel="noopener noreferrer" title="GitHub 仓库" aria-label="GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.37.07.5-.16.5-.36v-1.27c-2.08.45-2.52-1-2.52-1-.34-.87-.83-1.1-.83-1.1-.68-.46.05-.45.05-.45.75.05 1.14.77 1.14.77.67 1.15 1.76.82 2.19.63.07-.49.26-.82.47-1.01-1.66-.19-3.4-.83-3.4-3.7 0-.82.29-1.49.77-2.01-.08-.19-.34-.95.07-1.98 0 0 .63-.2 2.05.77a7.1 7.1 0 0 1 3.74 0c1.42-.97 2.04-.77 2.04-.77.41 1.03.15 1.79.08 1.98.48.52.77 1.19.77 2.01 0 2.88-1.75 3.51-3.41 3.7.27.23.51.68.51 1.38v2.04c0 .2.13.44.51.36A7.5 7.5 0 0 0 8 .5z"/></svg>
+      </a>
+      <button class="icon ghost" id="btnTheme" title="当前：跟随系统，点击切换（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
         <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>
       <button class="icon ghost" id="btnRefresh" title="刷新" aria-label="刷新">
@@ -1433,7 +1637,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       <details class="box exp-box">
         <summary class="box-sum">
           <span class="sum-chev" aria-hidden="true">▸</span>
-          <h3>积分到期提醒 <span class="hint">按自然日聚合 · 日均需耗 = 该日到期积分 ÷ 距到期天数 · 上游按失效时刻先后自动优先扣减（FEFO）</span></h3>
+          <h3>积分到期提醒 <span class="hint">按自然日聚合 · 日均需耗 = 该日到期积分 ÷ 距到期天数 · 上游按失效时刻先后自动优先扣减（FEFO） · 可用 / 已暂停 / 已禁用三档：暂停号居中、仍计入合计；禁用号垫底、不计入合计</span></h3>
           <span class="grow"></span>
           <span class="note" id="expNote"></span>
         </summary>
@@ -1473,22 +1677,37 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <!-- 分组筛选（issue #159）：账号的分组标签是服务端字段，这里只做筛选；
                组内批量按钮平时隐藏，选了某一组才出现——避免「以为在操作整池」。 -->
           <select id="accGroupFilter" class="xs" aria-label="按分组筛选"><option value="">全部分组</option></select>
+          <!-- 鉴权状态筛选（issue #338）：取值是服务端 auth_state 枚举，与 /healthz 的
+               reauth_required 同一判据——「6 个待重登」得能一键筛出是哪 6 个。 -->
+          <select id="accStateFilter" class="xs" aria-label="按鉴权状态筛选"><option value="">全部状态</option></select>
           <span id="accGroupActions" hidden>
             <button class="xs" type="button" data-gact="checkin">组内签到</button>
             <button class="xs" type="button" data-gact="pause">组内暂停选号</button>
             <button class="xs" type="button" data-gact="resume">组内恢复选号</button>
           </span>
-          <button class="xs" id="btnRemarks" title="批量编辑账号备注（本机）与分组（服务端）">备注 / 分组</button>
+          <button class="xs" id="btnRemarks" title="批量编辑账号备注与分组（都存服务端 state.json，跨浏览器保留）">备注 / 分组</button>
           <button class="xs" id="btnAccExport" title="导出全部账号凭证（JSON，含 token，可直接导入另一个实例；不含暂停/禁用/分组这类运行态）">导出账号</button>
+          <button class="xs" id="btnAccStateCsv" title="导出当前筛选视图的账号状态清单（CSV，不含任何 token；派活/对账/发群里用）">导出状态清单</button>
           <button class="xs" id="btnCheckinAll">全部签到</button>
           <button class="xs" id="btnTravelAll">旅行巡检</button>
           <button class="xs" id="btnActivityAll">活跃上报</button>
           <button class="xs" id="btnKeepaliveAll">全部保活</button>
+          <button class="xs" id="btnTokenUnit" title="切换用量数字的计量单位：英文缩写（k/m/b）或中文数量级（万/亿/万亿/亿亿）。只影响显示，不影响数据。">单位：英文</button>
         </header>
+        <!-- 多选批量：只在勾选了账号时出现。作用域是勾选集合（跨筛选保留），
+             与「组内批量」（按当前分组）不是一回事，文案各自写明。 -->
+        <div id="accSelBar" class="sel-bar" hidden>
+          <span id="accSelCnt" class="note">已选 0 个</span>
+          <button class="xs" type="button" data-sact="pause" title="把勾选的账号移出选号候选；签到 / 保活 / 余额刷新照常">暂停选号</button>
+          <button class="xs" type="button" data-sact="resume" title="把勾选的账号放回选号候选">恢复选号</button>
+          <button class="xs" type="button" data-sact="keep" title="把整池里其余账号全部暂停，只留勾选的号参与选号（会二次确认）">只留已选，其余暂停</button>
+          <button class="xs ghost" type="button" data-sact="clear">取消选择</button>
+        </div>
         <div class="tbl-wrap">
         <table class="acc">
           <thead><tr>
             <th class="mark" aria-hidden="true"></th>
+            <th class="sel"><input type="checkbox" id="accSelAll" aria-label="全选当前视图"></th>
             <th>账号</th><th>状态</th><th>积分</th>
             <th>成功 / 失败</th><th>在途</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
           </tr></thead>
@@ -1526,6 +1745,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         <header>
           <h3>代理池 <span class="hint">账号行可单独绑定；未绑定的走分区默认出口</span></h3>
           <span class="grow"></span>
+          <label class="note" style="display:flex;align-items:center;gap:6px">地区
+            <select id="proxyRegionFilter" aria-label="按地区筛选代理"></select>
+          </label>
           <button type="button" class="xs" id="proxyCheckAll"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>全部检测</button>
           <button type="button" class="xs primary" id="proxyAdd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>添加代理</button>
         </header>
@@ -1579,7 +1801,10 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label>超时（秒）<input id="proxyTimeout" type="number" min="1" max="300" value="10"></label>
             <label>连续失败禁用次数<input id="proxyFailures" type="number" min="1" max="100" value="3"></label>
             <label>连续成功恢复次数<input id="proxySuccesses" type="number" min="1" max="100" value="2"></label>
+            <label>每代理绑号上限<input id="proxyMaxBindings" type="number" min="0" max="1000" value="0" title="0 = 不限；只约束按地区自动分配"></label>
+            <label>旧式自动绑定改绑（连续不可用分钟）<input id="proxyRebindMinutes" type="number" min="0" max="10080" value="0" title="0 = 关闭；固定地区绑定不受此项影响"></label>
           </div>
+          <div class="note" style="margin-bottom:12px">每代理绑号上限只约束按地区分配；设为 0 不限。「固定地区」绑定在节点被判不健康（连续失败达到阈值）后立即在本地区内换节点，同地区没有可用节点就保持原绑定，绝不跨地区；上面的分钟数只作用于旧式自动分配绑定（0 = 关闭）。手工指定的固定绑定不会自动改绑。</div>
           <button type="button" class="primary" id="proxyHealthSave">保存设置</button>
         </details>
       </div>
@@ -1764,7 +1989,8 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         <header>
           <h3>积分到期分布</h3>
           <span class="grow"></span>
-          <span class="note">按批次到期日聚合，颜色区分账号</span>
+          <span class="note">账号 × 剩余天数矩阵，颜色区分账号</span>
+          <span class="seg" id="pkExpiryRealm" role="group" aria-label="账号域筛选"></span>
         </header>
         <div class="pad"><div id="pkExpiry"></div></div>
       </div>
@@ -1798,9 +2024,20 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <span class="lb">Token 时序</span>
               <span class="note" id="usChartNote">—</span>
               <span class="grow"></span>
-              <span class="legend"><i class="sw sw-p"></i>prompt<i class="sw sw-c"></i>completion<span class="sep"></span><i class="sw sw-hit"></i>缓存命中率<i class="sw sw-t"></i>均值</span>
+              <span class="legend"><i class="sw sw-p"></i>prompt 输入<i class="sw sw-c"></i>completion 输出<span class="sep"></span><i class="sw sw-hit"></i>缓存命中率<i class="sw sw-t"></i>均值</span>
             </div>
             <div id="usChart" class="uschart-body"></div>
+          </div>
+        </div>
+        <div class="pad">
+          <div class="uschart">
+            <div class="uschart-hd">
+              <span class="lb">吐字速率 时序</span>
+              <span class="note" id="usSpeedNote">—</span>
+              <span class="grow"></span>
+              <span class="legend"><i class="sw sw-spd"></i>吐字速率 (tok/s)<span class="sep"></span><i class="sw sw-t"></i>均值</span>
+            </div>
+            <div id="usSpeedChart" class="uschart-body"></div>
           </div>
         </div>
       </div>
@@ -1886,11 +2123,21 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <h3>账号</h3>
             <span class="grow"></span>
             <span class="note" id="mrAccNote"></span>
+            <span class="note" title="自动档在每轮账号快照刷新后按到期同步规则；切换本身不立即执行">自动</span>
+            <select id="mrAutoMode" class="xs" title="关 = 不自动；仅挂载 = 只给无到期号挂满规则；执行 = 双向同步">
+              <option value="off">关</option>
+              <option value="mount">仅挂载</option>
+              <option value="exec">执行</option>
+            </select>
+            <button class="xs" id="mrExecBtn" type="button" title="立即同步一次：N 日内有到期的号去勾规则、无到期的号挂满全部规则">执行</button>
           </header>
           <div class="tbl-wrap">
             <table class="acc">
               <thead><tr>
-                <th>账号</th><th class="num">积分</th><th>已挂规则</th><th class="num">操作</th>
+                <th>账号</th>
+                <th id="mrStatusHead" title="可用且无气泡状态 0 个，其中已挂规则 0 个，可用未挂规则 0 个">账号状态</th>
+                <th class="num" id="mrExpHead" title="N 个自然日（含今天）内到期的积分子集"><button class="xs" id="mrExpMinus" type="button" title="少一天">−</button><span id="mrExpLabel">7 日到期</span><button class="xs" id="mrExpPlus" type="button" title="多一天">+</button></th>
+                <th class="num">积分</th><th>已挂规则</th><th class="num">操作</th>
               </tr></thead>
               <tbody id="mrAccBody"></tbody>
             </table>
@@ -1947,6 +2194,22 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           </table>
         </div>
       </div>
+      <div class="box" id="mrlEventBox">
+        <header>
+          <h3>最近限流事件 <span class="hint">真实上游 6004 / 429 与本地 429 的触发快照；token/积分是触发时窗口累计（上游=单号，本地=池），不是本次失败请求的消耗</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="mrlEventNote"></span>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th>时间</th><th>域</th><th>模型</th><th>账号</th><th>来源</th><th class="num">次数</th>
+              <th class="num">触发时 token</th><th class="num">触发时积分</th><th>重置 / 原因</th><th>建议配额</th>
+            </tr></thead>
+            <tbody id="mrlEventBody"></tbody>
+          </table>
+        </div>
+      </div>
       <div class="hint" id="mrlFoot"></div>
     </section>
     <!-- <<< modellimits-view -->
@@ -1962,7 +2225,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <div class="hint" style="margin-bottom:8px">
             不等 429 才知情：按周期为每条「账号 × 模型」配额线发一个最小请求，
             撞到额度上限就把该模型记为冷却。默认关闭（这是真计费请求）。
-            周期与开关在「配置」页的 <code>pool.quota_scan_*</code>。
+            开关、周期与每轮条数在「配置」页的「<b>主动额度扫描</b>」块里改。
           </div>
           <div class="stats auto" id="qsStats"></div>
         </div>
@@ -1981,6 +2244,29 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           </table>
         </div>
       </div>
+    </section>
+
+    <section class="view" id="view-agents" hidden>
+      <div class="box">
+        <header><h3>选择客户端</h3><span class="grow"></span>
+          <span class="note" id="acNote" role="status"></span>
+        </header>
+        <div class="pad">
+          <div class="inline">
+            <label class="fld" style="min-width:210px"><span class="lb">客户端</span>
+              <select id="acClient" aria-label="客户端"></select></label>
+            <label class="fld" style="min-width:280px"><span class="lb">网关地址</span>
+              <input id="acBase" placeholder="留空 = 按当前访问地址推导"></label>
+            <label class="fld" style="min-width:190px"><span class="lb">默认模型</span>
+              <input id="acModel" placeholder="可留空"></label>
+            <button type="button" id="btnAcGen">生成</button>
+          </div>
+          <div class="hint" style="margin-top:10px">
+            只生成「路径 + 片段」，不写盘：面板常跑在远端或容器里，碰不到你浏览器所在机器的配置文件。
+          </div>
+        </div>
+      </div>
+      <div id="acOut"></div>
     </section>
 
     <section class="view" id="view-config" hidden>
@@ -2009,6 +2295,16 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label class="fld"><span class="lb">面板自动刷新间隔（秒）</span>
               <input name="poll_interval_sec" type="number" placeholder="0">
               <span class="hint">0 = 缺省 5 秒；负数 = 关闭自动刷新（仅手动更新）。页面切到后台时自动暂停。</span></label>
+          </div>
+        </div>
+
+        <div class="box">
+          <header><h3>风控连坐暂停</h3><span class="grow"></span><span class="note" id="restrictNote" role="status"></span></header>
+          <div class="pad">
+            <div class="inline">
+              <button type="button" id="btnRestrictRelease">立即解除暂停</button>
+              <span class="hint">11140 连坐暂停期间本域的 chat 请求直接 503；确认这一波已经过去再点此恢复派发。连坐计数与退避倍数会一并归零（下次触发重新从 30 秒起）。</span>
+            </div>
           </div>
         </div>
 
@@ -2051,10 +2347,10 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <div class="grid2" style="margin-top:8px">
               <label class="fld"><span class="lb">更新代理</span>
                 <input name="update_proxy" placeholder="socks5://127.0.0.1:1080">
-                <span class="hint">空 = 不显式设置。支持 http / https / socks5。</span></label>
+                <span class="hint">空 = 不显式设置。支持 http / https / socks5。留空保存即清掉。</span></label>
               <label class="fld"><span class="lb">资产下载镜像前缀</span>
                 <input name="update_mirror" placeholder="https://ghfast.top/">
-                <span class="hint">只代理资产下载；版本元数据与 sha256 校验仍直连 GitHub。</span></label>
+                <span class="hint">只代理资产下载；版本元数据与 sha256 校验仍直连 GitHub。留空保存即清掉。</span></label>
             </div>
             <label class="switch" style="margin-top:2px"><span class="lb">沿用环境变量代理</span>
               <input type="checkbox" name="update_proxy_from_env"></label>
@@ -2178,6 +2474,17 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <input name="breaker_threshold" type="number" min="1" placeholder="3"></label>
             </div>
             <div class="grid3">
+              <label class="fld"><span class="lb">账号出站最小间隔</span>
+                <input name="min_dispatch_interval" placeholder="0">
+                <span class="hint">同一账号两次出站至少相隔这么久；0 = 关闭（默认）</span></label>
+              <label class="fld"><span class="lb">出站间隔抖动</span>
+                <input name="min_dispatch_jitter" placeholder="0">
+                <span class="hint">在间隔上再随机加 0–N，避免固定节拍被识别为脚本</span></label>
+              <label class="fld"><span class="lb">出站排队上限</span>
+                <input name="dispatch_max_wait" placeholder="2s">
+                <span class="hint">单次最多排队这么久，超了直接出站；0 = 不限</span></label>
+            </div>
+            <div class="grid3">
               <label class="fld"><span class="lb">软限流冷却基数</span>
                 <input name="soft_rate" placeholder="600s"></label>
               <label class="fld"><span class="lb">软冷却退避上限</span>
@@ -2198,9 +2505,11 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">连败降权上限</span>
                 <input name="degrade_cooldown_max" placeholder="2h"></label>
               <label class="fld"><span class="lb">闲置补偿 / 小时</span>
-                <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5"></label>
+                <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5">
+                <span class="hint">填 0 会回落到默认 0.5（不允许关闭）</span></label>
               <label class="fld"><span class="lb">闲置补偿上限</span>
-                <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
+                <input name="idle_weight_max" type="number" step="0.1" placeholder="5">
+                <span class="hint">填 0 会回落到默认 5（不允许关闭）</span></label>
             </div>
             <div class="grid3">
               <label class="fld"><span class="lb">成本探索窗口</span>
@@ -2220,13 +2529,59 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <span class="hint">窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭</span></label>
               <label class="fld"><span class="lb">会话粘性 TTL</span>
                 <input name="ttl" placeholder="30m">
-                <span class="hint">改动需重启进程</span></label>
+                <span class="hint">全局兜底值（数据不足/无模型值时用）；保存即热生效，按模型自动调参见下方「模型缓存时间统计」</span></label>
               <label class="fld"><span class="lb">保留积分</span>
                 <input name="reserve_credits" type="number" min="0" placeholder="10">
                 <span class="hint">余额低于该值的账号停止接单（0 = 关闭，缺省 10）</span></label>
+              <label class="fld"><span class="lb">保留积分软线</span>
+                <input name="reserve_credits_soft" type="number" min="0" placeholder="0">
+                <span class="hint">余额跌破此值只停<b>新会话</b>，已绑定的会话继续烧到「保留积分」才换号（0 = 关闭）。上游缓存按账号算，临界点换号等于整段前缀重算</span></label>
             </div>
             <div class="switch"><span class="lb">快过期积分优先</span>
               <input type="checkbox" name="prefer_expiring"></div>
+            <div class="switch"><span class="lb">到期积分优先清仓（硬路由）</span>
+              <input type="checkbox" name="expiring_today_first"></div>
+            <label class="fld" style="max-width:340px"><span class="lb">清仓窗口（含今天）</span>
+              <select name="expiring_first_days">
+                <option value="1">仅今日（1 天，默认）</option>
+                <option value="2">今日 + 明日（2 天）</option>
+                <option value="3">今日起 3 天</option>
+                <option value="4">今日起 4 天</option>
+                <option value="5">今日起 5 天</option>
+                <option value="6">今日起 6 天</option>
+                <option value="7">今日起 7 天</option>
+              </select>
+              <span class="hint">窗口内的到期批次参与硬路由，仅在开关开启时生效；保存即热生效</span>
+            </label>
+            <div class="hint" style="margin-top:-2px">开启后若窗口内存在到期积分，所有请求优先打到窗口内到期批次最早的账号，该账号窗口桶扣完后自动切下一个窗口内到期账号（单号在途满则溢出到下一个），窗口内全部烧完自动恢复普通路由。期间绕过会话粘性并忽略保留积分/积分保底（允许烧穿），禁用/暂停/冷却/模型规则/在途上限/当日积分预算仍生效；保存即热生效。</div>
+          </div>
+        </div>
+
+        <div class="box">
+          <header><h3>主动额度扫描</h3></header>
+          <div class="pad">
+            <div class="hint" style="margin-bottom:8px">
+              按周期为每条「账号 × 模型」配额线发一个最小请求，撞到额度上限就把该模型记为冷却，
+              不必等真实请求撞 429 才发现。这是<b>真计费请求</b>，默认关闭。<br>
+              每轮条数与周期改完立即生效；<b>开关与模型白名单改完要重启进程</b>（面板会提示）。
+            </div>
+            <div class="switch"><span class="lb">启用额度扫描</span>
+              <input type="checkbox" name="quota_scan_enabled">
+              <span class="hint"><b>改动后重启生效</b></span></div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">扫描周期（分钟）</span>
+                <input name="quota_scan_interval_minutes" type="number" min="30" max="10080" placeholder="360">
+                <span class="hint">合法 30~10080；默认 360（6 小时），比额度重置更密没有收益</span></label>
+              <label class="fld"><span class="lb">每轮最多扫几条</span>
+                <input name="quota_scan_batch" type="number" min="1" placeholder="4">
+                <span class="hint">串行 + 间隔发送，别和真实请求抢上游</span></label>
+              <label class="fld"><span class="lb">连续失败几次推周期</span>
+                <input name="quota_scan_max_fails" type="number" min="1" placeholder="3">
+                <span class="hint">连续失败达此次数后不再短退避，直接等下一周期</span></label>
+            </div>
+            <label class="fld"><span class="lb">模型白名单</span>
+              <input name="quota_scan_models" placeholder="留空 = 用每个账号近期实测过的模型">
+              <span class="hint">逗号分隔。留空时只扫每个账号近期真实用过、且未过期的模型；改动需重启</span></label>
           </div>
         </div>
 
@@ -2269,6 +2624,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 </select>
                 <span class="hint">不带 cn:/global: 前缀的请求走哪个域（issue #320）；只对对话主路径生效，目录里没有该模型的域不会被选中，保存即热生效</span></label>
             </div>
+            <div class="switch"><span class="lb">用量报表归并模型别名</span>
+              <input type="checkbox" name="models_merge_aliases_in_usage"></div>
+            <div class="hint">开启后用量页与模型窗口额度按上面的「模型映射」把客户端名并到真实模型，同一个上游模型不再因为调用名不同分成多行；只改报表口径，不动路由，保存即热生效。</div>
 
             <div class="hr"></div>
             <div class="grid2">
@@ -2306,10 +2664,25 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <input name="usage_cache_hit_rewrite_buckets" placeholder='[{"probability":30,"hit_percent":30},{"probability":30,"hit_percent":80}]'>
                 <span class="hint">probability=进入该档概率，hit_percent=命中百分比；余量不重写。默认 30/30 + 30/80。</span></label>
             </div>
+            <div class="switch"><span class="lb">出站 Prompt 双向脱敏</span>
+              <input type="checkbox" name="redact_enabled"></div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">脱敏词</span>
+                <input name="redact_words" placeholder="AcmeCorp, 张三"></label>
+              <label class="fld"><span class="lb">从不脱敏</span>
+                <input name="redact_allow" placeholder="support@acme.com"></label>
+            </div>
+            <div class="hint">开启后，发给上游的 messages 里匹配到的 API key / 私钥 / JWT / Bearer / 口令赋值与上面的脱敏词会换成 <code>{{KIND_xxxxxxxx}}</code> 占位符；回复（流式与非流式）里的占位符再换回原值，客户端读到的始终是真值。原值只在网关内存里，不落盘不进日志；同值恒定同占位符。保存即热生效，只作用于 chat 的 messages（不动工具定义与其它端点）。</div>
             <div class="switch"><span class="lb">嵌入端点 /v1/embeddings</span>
               <input type="checkbox" name="embeddings_enabled"></div>
             <div class="hint">实验特性，默认关闭。上游嵌入模型与对话模型是两套注册表，实测只有 <code>bge-m3</code>（1024 维）可用；
               关闭时端点仍在但回 403 <code>embeddings_disabled</code>。改动即时生效。</div>
+            <div class="switch"><span class="lb">语音合成 /v1/audio/speech（TTS）</span>
+              <input type="checkbox" name="tts_enabled"></div>
+            <div class="switch"><span class="lb">语音识别 /v1/audio/transcriptions（ASR）</span>
+              <input type="checkbox" name="asr_enabled"></div>
+            <div class="hint">实验特性，默认关闭。关闭时端点仍在但回 403 <code>tts_disabled</code> / <code>asr_disabled</code>；
+              保存即热生效，打开后仍受上游账号权限限制。只出 <code>wav</code> / <code>pcm</code>，ASR 音频上限 3MB、须带容器头。</div>
             <div class="switch"><span class="lb">混元 3D 生成 /v1/3d/*</span>
               <input type="checkbox" name="three_d_enabled"></div>
             <div class="hint">实验特性，默认关闭。关闭时端点回 403 <code>three_d_disabled</code>，MCP 的
@@ -2319,6 +2692,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               该敏感字段不在本页面表单里，保存面板配置后热生效。只有自动签发不可用或已关闭、且没有手工凭证时，
               才会回 503 <code>three_d_credential_missing</code>。自动签发开关需手工修改
               <code>features.three_d_auto_token</code> 并重启。</div>
+            <div class="switch"><span class="lb">托管 web_search（服务端联网）</span>
+              <input type="checkbox" name="hosted_web_search_enabled"></div>
+            <div class="hint">默认开启。开着时 /v1/responses 的托管 <code>web_search</code> 与 /v1/messages 的 <code>web_search</code> 服务端工具由网关执行（探测 → 检索 → 注入）：每轮先多打一次非流式上游，模型不需要搜索时这轮白跑一遍、积分多扣一次，客户端首字也被它整段拖住。关掉后不探测不检索，直接按普通对话跑（模型靠自身知识回答）。保存即热生效。</div>
             <div class="switch"><span class="lb">会话粘性路由</span>
               <input type="checkbox" name="session_sticky_enabled"></div>
             <div class="switch" style="margin-top:10px"><span class="lb">粘性键只看第一个 system</span>
@@ -2339,6 +2715,45 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <span class="hint">默认 4，0 = 默认值。只在该会话并发时才真的摊开：顺序请求在途为 0，仍回到原绑定号，多轮前缀缓存不跳号。</span></label>
             <div class="hint" style="margin-top:6px">多号并发只对「命中上面 system 拆分前缀、且该模型在拆分预热清单里」的请求生效：这些请求的固定前缀在号池里被预热过，摊到多个号上才不会多付冷前缀的钱；其它请求仍是单号粘性。<strong>保存即热生效</strong></div>
             <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
+          </div>
+        </div>
+
+        <div class="box">
+          <header><h3>模型缓存时间统计（会话粘性）</h3></header>
+          <div class="pad">
+            <div class="hint" style="margin-bottom:8px">
+              从实时请求日志推断每个模型的缓存存活时间：只统计间隔 ≥5 分钟、prompt ≥10K token 的空闲样本（连续任务内秒级命中不计入建议值）。
+              下界取最长命中（至少能活这么久），建议值 = 最长命中×1.2；只有比最长命中还晚的失效样本 ≥5 个时才取 P25×0.9 封顶，
+              取整到 5 分钟、限制在 5 分钟~7 天。有效样本不足时不出建议，沿用全局 TTL（默认 30 分钟）；尚无上界时只上调、不下调。
+              开关状态与当前生效值也可在 <code>config.json</code> 的 <code>session_sticky</code> 节查看。
+            </div>
+            <div class="switch"><span class="lb">智能设定会话粘性</span>
+              <input type="checkbox" name="session_smart_ttl"></div>
+            <div class="hint">默认开启：按「评估节拍」刷新统计并评估，按模型把建议值应用到会话粘性 TTL；同一模型两次调整至少间隔「自动调整间隔」，且建议值相对当前生效值变化不足阈值时不改。关闭后停止自动更新，继续沿用「手动按模型 TTL &gt; 上一次生效值 &gt; 全局 TTL」。</div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">手动按模型 TTL</span>
+                <textarea name="session_model_ttl" rows="4" spellcheck="false" style="font-family:var(--mono);font-size:12.5px;line-height:1.6;min-height:96px" placeholder="deepseek-v4.1-flash=15m&#10;global:glm-5.3=1h"></textarea>
+                <span class="hint">每行一条「模型=时长」；裸名同时作用于 cn/global。手动值始终优先于自动值，留空 = 全部走自动/全局</span></label>
+              <label class="fld"><span class="lb">自动调整间隔</span>
+                <input name="session_auto_apply_interval" placeholder="6h">
+                <span class="hint">同一模型两次自动调整的最小间隔</span></label>
+              <label class="fld"><span class="lb">评估节拍</span>
+                <input name="session_eval_interval" placeholder="5m">
+                <span class="hint">后台刷新统计/落盘的频率；改参频率仍由上面的间隔与阈值限制</span></label>
+              <label class="fld"><span class="lb">统计样本窗口</span>
+                <input name="session_sample_window" placeholder="72h">
+                <span class="hint">只用最近这段时间内的样本</span></label>
+              <label class="fld"><span class="lb">最少有效样本</span>
+                <input name="session_min_samples" type="number" min="1" placeholder="20">
+                <span class="hint">只统计间隔 ≥5 分钟、prompt ≥10K token 的空闲有效（命中）样本；比最长命中还晚的失效样本另需 ≥5 个才启用上界封顶</span></label>
+              <label class="fld"><span class="lb">改动阈值（%）</span>
+                <input name="session_change_threshold_percent" type="number" min="1" max="90" placeholder="20">
+                <span class="hint">建议值相对当前值变化不足该百分比时不改（最小 5 分钟）</span></label>
+            </div>
+            <div style="margin:8px 0 4px">
+              <button type="button" id="btnCacheStatsRefresh">刷新缓存统计</button>
+            </div>
+            <div id="cacheStatsBox" class="hint">尚未加载</div>
           </div>
         </div>
 
@@ -2534,6 +2949,14 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <option value="error">错误</option>
               </select>
             </div>
+            <div class="events-filter-group">
+              <label for="eventFilterEffort">推理</label>
+              <select id="eventFilterEffort">
+                <option value="">全部</option>
+                <option value="off">关闭思考</option>
+                <option value="on">开启思考</option>
+              </select>
+            </div>
             <span class="trange" id="reqRange"></span>
             <button class="xs ghost" id="btnEventClearFilters" type="button">清除筛选</button>
             <span class="grow"></span>
@@ -2631,26 +3054,66 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         </div>
       </div>
 
-      <!-- 错误汇总：日志环里的 WARN/ERR 按「账号 × 类型」聚合（见 errors.go）。
-           原始日志几十行同质 WARN 时，「谁报错 44 次、谁只 1 次」这个差异只能靠聚合才看得见。 -->
+      <!-- 错误汇总：按时间窗口聚合日志环/落盘里的 WARN/ERR（见 errors.go）。
+           主表按「类型」汇总、可展开到账号×模型明细；info 类折叠在下方独立区块；
+           「确认」存服务端文件（见 errorack.go），再次发生会自动回到未确认。 -->
       <div id="logPaneErrors" hidden>
         <div class="box">
           <header>
-            <h3>错误汇总 <span class="hint">按账号 × 类型聚合，最该看的排最前</span></h3>
+            <h3>错误汇总 <span class="hint">按时间窗口聚合，最该看的排最前</span></h3>
             <span class="grow"></span>
-            <!-- 「已读」只记在本机（issue #288），不清日志环：清空会把还没处理的真故障一起删掉。 -->
-            <button class="xs" id="btnErrRead" title="把当前表里的行记成已读（之后新出现的仍然正常显示）">标为已读</button>
-            <button class="xs" id="btnErrHideRead">隐藏已读：关</button>
+            <span class="chips" id="errWindows">
+              <button class="xs chip" data-win="1h">1 小时</button>
+              <button class="xs chip" data-win="6h">6 小时</button>
+              <button class="xs chip on" data-win="24h">24 小时</button>
+              <button class="xs chip" data-win="7d">7 天</button>
+            </span>
+            <button class="xs" id="btnErrAckAll" title="把当前窗口内所有未确认的错误记为已确认（再次发生仍会提醒）">全部确认</button>
             <span class="note" id="errNote">—</span>
           </header>
+          <div class="err-overview" id="errOverview"></div>
+          <div class="err-filter">
+            <span class="chips" id="errLevels">
+              <button class="xs chip on" data-lv="all">全部</button>
+              <button class="xs chip" data-lv="bad">严重</button>
+              <button class="xs chip" data-lv="warn">警告</button>
+              <button class="xs chip" data-lv="info">提示</button>
+            </span>
+            <select id="errScope" aria-label="问题域">
+              <option value="">全部问题域</option>
+              <option value="账号">账号</option>
+              <option value="模型">模型</option>
+              <option value="请求">请求</option>
+              <option value="上游">上游</option>
+              <option value="任务">任务</option>
+              <option value="网关">网关</option>
+              <option value="其他">其他</option>
+            </select>
+            <input class="err-search" id="errSearch" placeholder="搜索账号 / 类型 / 模型 / 样本">
+            <label class="err-check"><input type="checkbox" id="errOnlyUnacked"> 只看未确认</label>
+          </div>
           <div class="tbl-wrap req-wrap">
-            <table class="acc req">
+            <table class="acc req errsum">
               <thead><tr>
-                <th>账号</th><th>类型</th><th>上游码</th><th>模型</th>
-                <th class="num">次数</th><th>最近</th><th>解除时刻</th><th>样本</th>
+                <th>级别</th><th>类型</th><th>问题域</th><th class="num">次数</th><th class="num">较上窗口</th>
+                <th>涉及</th><th>首次</th><th>最近</th><th>状态</th><th>分布</th><th>样本</th><th>操作</th>
               </tr></thead>
               <tbody id="errBody"></tbody>
             </table>
+          </div>
+          <div class="err-info" id="errInfoWrap" hidden>
+            <details id="errInfoBox">
+              <summary id="errInfoSummary">提示 / 正常事件</summary>
+              <div class="tbl-wrap req-wrap">
+                <table class="acc req errsum">
+                  <thead><tr>
+                    <th>类型</th><th>问题域</th><th class="num">次数</th><th>涉及</th>
+                    <th>最近</th><th>分布</th><th>样本</th><th>操作</th>
+                  </tr></thead>
+                  <tbody id="errInfoBody"></tbody>
+                </table>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -2760,6 +3223,14 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label class="realm-opt"><input type="radio" name="addSite" value="workbuddy"> 国际版（Global）</label>
           </div>
           <div class="hint" style="font-size:12px;margin-top:2px">国际版登录后，网关自动完成注册地区、激活与试用额度领取，全程无需手动操作。（走 www.workbuddy.ai 桌面端口径）</div>
+          <div class="realm-row" style="padding-top:10px">
+            <label class="realm-opt" for="addProxy" style="cursor:default">出口：</label>
+            <select id="addProxy" aria-label="添加账号出口" style="width:auto;min-width:240px;max-width:100%;padding:4px 8px;font-size:12.5px">
+              <option value="auto">自动选择（随机可用代理）</option>
+              <option value="direct">直连</option>
+            </select>
+          </div>
+          <div class="hint" style="font-size:12px;margin-top:-4px;margin-bottom:8px">可手动指定出口 IP，或选择「固定地区」；添加后账号固定在该地区代理组，节点故障只在本地区内切换。选「自动」时从可用代理里随机挑一条。</div>
         </div>
         <div id="addLoad" class="state" hidden><span class="dots">正在获取授权链接</span></div>
         <div id="addReady" hidden>
@@ -2767,6 +3238,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <div class="url" id="addUrl"></div>
           <div class="qrbox" id="addQr" hidden></div>
           <div class="state" id="addPoll"><span class="dots">等待授权完成，自动检测中</span></div>
+          <div class="hint" id="addRoute" hidden style="font-size:12px"></div>
         </div>
         <div id="addDone" class="state ok" hidden></div>
         <div id="addErr" class="state err" hidden></div>
@@ -2861,19 +3333,20 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
   </div>
 </div>
 
-<!-- 账号备注（只写本机 localStorage）与分组（服务端 state.json）；账号池与用量两个视图同步显示 -->
+<!-- 账号备注与分组（都存服务端 state.json）；账号池与用量两个视图同步显示 -->
 <div class="veil" id="remarkVeil">
   <div class="dlg" style="width:760px">
     <header>
       <h3>账号备注与分组</h3>
-      <div class="hint">备注只存在本机浏览器（localStorage: wb2api.remarks.v1），不写回后端；账号池与用量页会同时显示「备注 + 原昵称」。留空即清除该账号备注。<br>
-        分组写回服务端（state.json），用于账号池按组筛选与组内批量操作；只提交改动过的行。分组不参与选号 / 计费 / 鉴权。</div>
+      <div class="hint">备注与分组都存服务端（state.json），换浏览器 / 清缓存都保留；账号池与用量页会同时显示「备注 + 原昵称」。留空即清除该账号的备注或分组。<br>
+        分组用于账号池按组筛选与组内批量操作。两者都不参与选号 / 计费 / 鉴权；只提交改动过的行。<br>
+        旧版本机备注（localStorage: wb2api.remarks.v1）如有残留，可在下方逐条上传到服务端。</div>
     </header>
     <div class="body">
       <div class="rm-list" id="remarkBody"></div>
     </div>
     <footer>
-      <button class="danger" id="btnRemarkClear">清空全部</button>
+      <button class="danger" id="btnRemarkClear" title="清空服务端全部账号的备注（不含分组），会先列出受影响账号">清空全部备注</button>
       <span class="grow"></span>
       <button id="btnRemarkClose">关闭</button>
       <button class="primary" id="btnRemarkSave">保存</button>
@@ -3036,6 +3509,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
   </div>
 </div>
 <!-- <<< modellimits-dlg -->
+<div id="pkTip" class="pk-tip" hidden></div>
 <script src="app.js"></script>
 </body>
 </html>

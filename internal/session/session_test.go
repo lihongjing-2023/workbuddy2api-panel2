@@ -164,6 +164,44 @@ func TestExtractKeyPriority(t *testing.T) {
 	}
 }
 
+// TestExtractKeyWithHeaderKeepsSessionAcrossCompaction 上下文压缩会改写 system 与
+// 首条 user，内容派生键随之漂移；客户端声明的会话头不随压缩变化，必须优先。
+func TestExtractKeyWithHeaderKeepsSessionAcrossCompaction(t *testing.T) {
+	const sid = "hermes-session-42"
+	before := `{"model":"glm-5.3","messages":[{"role":"system","content":"sys-v1"},{"role":"user","content":"旧问题"}]}`
+	after := `{"model":"glm-5.3","messages":[{"role":"system","content":"sys-v2（压缩摘要）"},{"role":"user","content":"[摘要] 旧问题的要点"}]}`
+
+	// 前提：没有头时派生键确实漂移（否则本用例测不到头的作用）。
+	if ExtractKey([]byte(before)) == ExtractKey([]byte(after)) {
+		t.Fatal("压缩前后派生键应不同（前提不成立）")
+	}
+
+	k1 := ExtractKeyWithHeader([]byte(before), sid)
+	k2 := ExtractKeyWithHeader([]byte(after), sid)
+	if k1 == "" || k1 != k2 {
+		t.Fatalf("同一会话头必须得到同一键：%q vs %q", k1, k2)
+	}
+	if !strings.HasPrefix(k1, headerKeyPrefix) {
+		t.Fatalf("头派生键应带 %q 前缀，got %q", headerKeyPrefix, k1)
+	}
+
+	// 无 body 也认头（纯工具续写/无 messages 的请求仍要保持会话）。
+	if got := ExtractKeyWithHeader(nil, sid); got != k1 {
+		t.Fatalf("无 body 也应认头，got %q", got)
+	}
+
+	// 头优先于 body 里的显式会话键（客户端已明确声明会话）。
+	withBody := `{"conversation_id":"body-key","messages":[{"role":"user","content":"hi"}]}`
+	if got := ExtractKeyWithHeader([]byte(withBody), sid); got != k1 {
+		t.Fatalf("头应优先于 body 会话键，got %q", got)
+	}
+
+	// 空头 / 纯空白 → 回落 body 提取（老客户端零回归）。
+	if got := ExtractKeyWithHeader([]byte(`{"conversation_id":"body-key"}`), "  "); got != "body-key" {
+		t.Fatalf("空头应回落 ExtractKey，got %q", got)
+	}
+}
+
 func TestConcurrentSameKeyAssignsOnce(t *testing.T) {
 	avail := []string{"a1", "a2", "a3", "a4", "a5"}
 	r := routerWith(newCountingStore(), avail, time.Minute)
@@ -478,5 +516,36 @@ func TestExtractKeyModeSystemOnly(t *testing.T) {
 	// 默认口径零回归：ExtractKey == ExtractKeyMode(body, false)。
 	if ExtractKey(body) != ExtractKeyMode(body, false) || DeriveCacheKey(body) != DeriveCacheKeyMode(body, false) {
 		t.Fatal("默认口径必须与旧行为一致")
+	}
+}
+
+// TestExtractKeyWithHeaderMode 合并接缝：上游 X-BuddyHub-Session-ID 会话头与本地
+// systemOnly 派生模式同时生效时的优先级与回落。
+func TestExtractKeyWithHeaderMode(t *testing.T) {
+	body1 := []byte(`{"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"第一问"}]}`)
+	body2 := []byte(`{"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"另一个话题"}]}`)
+
+	// 头非空时优先于一切 body 键与派生规则，且不随消息变化。
+	h1 := ExtractKeyWithHeaderMode(body1, " sess-1 ", true)
+	h2 := ExtractKeyWithHeaderMode(body2, "sess-1", false)
+	if h1 == "" || h1 != h2 || !strings.HasPrefix(h1, headerKeyPrefix) {
+		t.Fatalf("同一会话头应得同一 h- 键: %q vs %q", h1, h2)
+	}
+	explicit := []byte(`{"conversation_id":"c-9","messages":[{"role":"user","content":"x"}]}`)
+	if got := ExtractKeyWithHeaderMode(explicit, "sess-1", false); got != h1 {
+		t.Fatalf("会话头应优先于 conversation_id: %q", got)
+	}
+
+	// 头为空/纯空白时回落 systemOnly 口径。
+	for _, hdr := range []string{"", "   "} {
+		if got := ExtractKeyWithHeaderMode(body1, hdr, true); got != ExtractKeyMode(body1, true) {
+			t.Fatalf("空头(systemOnly=true)应等于 ExtractKeyMode: %q", got)
+		}
+		if got := ExtractKeyWithHeaderMode(body1, hdr, false); got != ExtractKey(body1) {
+			t.Fatalf("空头(systemOnly=false)应等于 ExtractKey: %q", got)
+		}
+	}
+	if ExtractKeyWithHeaderMode(body1, "", false) != ExtractKeyWithHeader(body1, "") {
+		t.Fatal("ExtractKeyWithHeader 应与 systemOnly=false 等价")
 	}
 }

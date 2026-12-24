@@ -130,7 +130,7 @@ func TestSplitWarmPrewarmsBeforeSend(t *testing.T) {
 		}
 		mu.Unlock()
 		sse := "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n" +
-			"data: {\"usage\":{\"prompt_tokens\":13312,\"prompt_cache_hit_tokens\":" + itoa(hit) + "}}\n\n" +
+			"data: {\"usage\":{\"prompt_tokens\":13312,\"prompt_cache_hit_tokens\":" + warmItoa(hit) + "}}\n\n" +
 			"data: [DONE]\n\n"
 		return &http.Response{
 			StatusCode: 200,

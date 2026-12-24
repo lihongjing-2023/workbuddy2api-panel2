@@ -28,7 +28,9 @@ func (d Decision) Allow() bool { return d.Action == "" }
 type TrackerConfig struct {
 	// Path 是策略文件路径；空串表示只在内存里跑（测试/未配置持久化时）。
 	Path string
-	Deps Deps
+	// EventPath 是限流事件账本路径；空串表示只存内存（测试）。
+	EventPath string
+	Deps      Deps
 	// RefreshEvery 是后台重算周期；<=0 用 30s。
 	RefreshEvery time.Duration
 	Logf         func(format string, args ...any)
@@ -67,10 +69,17 @@ type accountQuotaState struct {
 type Tracker struct {
 	cfg TrackerConfig
 
+	// opMu 串行化策略的读-改-写（Upsert/Delete/... 都是 Policy()→改→落盘）：
+	// 两个管理员同时改，没有它后写者会拿旧快照盖掉先写者的改动。
+	// 锁序：opMu 在外，mu 在内。
+	opMu sync.Mutex
+
 	mu          sync.Mutex
 	policy      Policy
 	lastErr     error
 	quotaResets map[string]time.Time // usageKey -> 上游 6004 重置时刻
+	events      []LimitEvent         // 最近的真实限流事件（新→旧由 Events 排序）
+	lastEventAt time.Time            // 上次把事件账本落盘时的事件时刻，合并写入节流
 
 	view      atomic.Pointer[View]
 	decisions atomic.Pointer[map[string]Decision]
@@ -88,6 +97,12 @@ func NewTracker(cfg TrackerConfig) *Tracker {
 	if err != nil {
 		t.lastErr = err
 		t.logf("模型限流映射：%v", err)
+	}
+	if events, eerr := loadLimitEvents(cfg.EventPath); eerr != nil {
+		t.lastErr = eerr
+		t.logf("模型限流映射：%v", eerr)
+	} else {
+		t.events = events
 	}
 	t.policy = NormalizePolicy(p)
 	t.Refresh()
@@ -241,6 +256,12 @@ func (t *Tracker) Save(p Policy) (Policy, error) {
 	if t == nil {
 		return p, fmt.Errorf("模型限流映射未启用")
 	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	return t.save(p)
+}
+
+func (t *Tracker) save(p Policy) (Policy, error) {
 	p = NormalizePolicy(p)
 	p.UpdatedAt = time.Now().UTC()
 	if err := Validate(p); err != nil {
@@ -265,6 +286,8 @@ func (t *Tracker) Upsert(l ModelLimit) (Policy, error) {
 	if t == nil {
 		return l2p(l), fmt.Errorf("模型限流映射未启用")
 	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	n := Normalize(l)
 	if err := ValidateLimit(n); err != nil {
 		return t.Policy(), err
@@ -272,7 +295,7 @@ func (t *Tracker) Upsert(l ModelLimit) (Policy, error) {
 	p := t.Policy()
 	if n.Realm == "" && n.Model == "" {
 		p.Default = n
-		return t.Save(p)
+		return t.save(p)
 	}
 	replaced := false
 	for i := range p.Overrides {
@@ -285,7 +308,7 @@ func (t *Tracker) Upsert(l ModelLimit) (Policy, error) {
 	if !replaced {
 		p.Overrides = append(p.Overrides, n)
 	}
-	return t.Save(p)
+	return t.save(p)
 }
 
 // SetLimitOrder 只改某层的 6004 处理顺序，不碰该层其它字段。
@@ -294,6 +317,8 @@ func (t *Tracker) SetLimitOrder(realm, model, order string) (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	order = strings.ToLower(strings.TrimSpace(order))
 	if order != "" && order != OrderAccountFirst && order != OrderModelFirst {
 		return t.Policy(), fmt.Errorf("未知 6004 处理顺序 %q", order)
@@ -304,20 +329,20 @@ func (t *Tracker) SetLimitOrder(realm, model, order string) (Policy, error) {
 		if p.Default.LimitOrder == "" {
 			p.Default.LimitOrder = OrderAccountFirst
 		}
-		return t.Save(p)
+		return t.save(p)
 	}
 	want := NormalizeOverride(ModelLimit{Realm: realm, Model: model, LimitOrder: order})
 	for i := range p.Overrides {
 		if sameScope(p.Overrides[i], want) {
 			p.Overrides[i].LimitOrder = order
-			return t.Save(p)
+			return t.save(p)
 		}
 	}
 	if order == "" {
 		return p, nil
 	}
 	p.Overrides = append(p.Overrides, want)
-	return t.Save(p)
+	return t.save(p)
 }
 
 // SetOnlyObserve 切换全局总闸：true = 只观察（本地不拦/不改道），false = 手动策略生效。
@@ -325,9 +350,11 @@ func (t *Tracker) SetOnlyObserve(observe bool) (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	p := t.Policy()
 	p.OnlyObserve = observe
-	return t.Save(p)
+	return t.save(p)
 }
 
 // Delete 删除一条覆盖项（按域+模型匹配，忽略大小写）。
@@ -335,6 +362,8 @@ func (t *Tracker) Delete(realm, model string) (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	want := Normalize(ModelLimit{Realm: realm, Model: model})
 	p := t.Policy()
 	kept := make([]ModelLimit, 0, len(p.Overrides))
@@ -345,7 +374,7 @@ func (t *Tracker) Delete(realm, model string) (Policy, error) {
 		kept = append(kept, o)
 	}
 	p.Overrides = kept
-	return t.Save(p)
+	return t.save(p)
 }
 
 // ApplyPreset 套用内置预设。
@@ -353,11 +382,13 @@ func (t *Tracker) ApplyPreset(id string) (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	p, err := ApplyPreset(t.Policy(), id)
 	if err != nil {
 		return t.Policy(), err
 	}
-	return t.Save(p)
+	return t.save(p)
 }
 
 // Reset 回到出厂口径（跟随上游）。
@@ -365,7 +396,9 @@ func (t *Tracker) Reset() (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
-	return t.Save(DefaultPolicy())
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	return t.save(DefaultPolicy())
 }
 
 // Decide 返回该 (域, 模型) 此刻的判定。零值 = 放行；未启用或行不存在也放行

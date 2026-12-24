@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,9 @@ const ctx = {
   accRealmFilter: 'all', lastAccountsList: [],
   // 分组筛选是 renderAccounts 里新增的模块级状态（同上，抽取范围外）：按真实初值注入。
   accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {},
+  syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  // 多选与归类同样是模块级状态（抽取范围外）：按真实初值注入。
+  accSel: new Set(), syncAccSelBar: () => {},
   rateLimitRowsHtml: () => '', formatTokenCount: () => '0', formatLatency: () => '-', formatRate: () => '-',
   // 禁用原因分类与时长：定义在 renderAccounts 之前（抽取范围外），此处按真实实现注入，
   // 否则 renderAccounts 一进禁用分支就 ReferenceError。
@@ -137,6 +141,8 @@ const ctx = {
     if (/manual|手动/.test(r)) return { label: '手动禁用', tone: 'warn', action: '随时可恢复' };
     return { label: '已禁用', tone: 'warn', action: '' };
   },
+  wCell: () => '<td></td>',   // 权重单元格（本测试不关心）
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   disabledAge: () => '3 天前',
 };
 vm.createContext(ctx);
@@ -292,5 +298,37 @@ vm.runInContext(src.slice(start, end) + '\nthis.loadOverview = loadOverview;', c
 	}
 	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
+	}
+}
+
+// 面板入口：{"model":"global:glm-5.3"} 只解这一个模型的冷却，realm 前缀要剥掉
+// （modelCooldowns 的键是裸名），同号其他模型保留。改前该路由不存在 → 先红。
+func TestAccountClearCooldownByModel(t *testing.T) {
+	p := pool.New("")
+	p.Add(testRealmAuth(t, "cn-1", "cn"))
+	p.CooldownSoftForModel("cn-1", time.Minute, time.Now().Add(time.Hour), "glm-5.3", "6004 model rate limit")
+	p.CooldownSoftForModel("cn-1", time.Minute, time.Now().Add(time.Hour), "hy3-x", "6004 model rate limit")
+	pn := New(Config{Version: "test", Pool: p})
+
+	rec := httptest.NewRecorder()
+	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/panel/api/accounts/cn-1/clear_cooldown", strings.NewReader(`{"model":"global:glm-5.3"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	st, _ := p.Status("cn-1")
+	if len(st.RateLimitedModels) != 1 || st.RateLimitedModels[0].Model != "hy3-x" {
+		t.Fatalf("rate_limited_models=%+v want 只剩 hy3-x", st.RateLimitedModels)
+	}
+}
+
+// 未知账号 404；账号不存在时不得落任何状态。
+func TestAccountClearCooldownUnknownAccount(t *testing.T) {
+	pn := New(Config{Version: "test", Pool: pool.New("")})
+	rec := httptest.NewRecorder()
+	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/panel/api/accounts/nope/clear_cooldown", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status=%d want 404", rec.Code)
 	}
 }

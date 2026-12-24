@@ -37,6 +37,8 @@ func realmAwareAvailableForModel(p *pool.Pool) func(model string) []string {
 type alertSource struct {
 	pool *pool.Pool
 	h    *server.Handler
+	// modelLimits 给 pool_pct_high 规则供数（model_limits 页同源快照；nil = 无行）。
+	modelLimits *ratelimit.Tracker
 }
 
 func (s alertSource) Health(realm string) alert.Health {
@@ -48,6 +50,24 @@ func (s alertSource) Health(realm string) alert.Health {
 }
 
 func (s alertSource) WAFActive() bool { return s.h.WAFActive() }
+
+// PoolPctRows 实现 alert.PoolPctSource：每模型一行的 pool.pct（推算额度）。
+func (s alertSource) PoolPctRows() []alert.PoolPctRow {
+	rows := s.modelLimits.View().Rows
+	out := make([]alert.PoolPctRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, alert.PoolPctRow{
+			Model:           r.FullName,
+			Pct:             r.Pool.Pct,
+			UsedTokens:      r.Pool.UsedTokens,
+			QuotaTokens:     r.Pool.QuotaTokens,
+			WindowSec:       r.WindowSec,
+			LimitedAccounts: r.LimitedAccounts,
+			ResetAt:         r.QuotaResetAt,
+		})
+	}
+	return out
+}
 
 // newModelLimitsTracker 装配模型限流映射 tracker（internal/ratelimit 的唯一实例）。
 //
@@ -62,7 +82,8 @@ func (s alertSource) WAFActive() bool { return s.h.WAFActive() }
 func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorder, live *livecfg.Holder, stateFile string) *ratelimit.Tracker {
 	path := stateSibling(stateFile, "model_limits.json")
 	return ratelimit.NewTracker(ratelimit.TrackerConfig{
-		Path: path,
+		Path:      path,
+		EventPath: stateSibling(stateFile, "limit_events.json"),
 		Deps: ratelimit.Deps{
 			// 窗口内 (域, 账号, 模型) 的消耗：配额是按账号发的，必须保留账号这一维。
 			Usage: func(d time.Duration) []ratelimit.UsageRow {
@@ -79,7 +100,7 @@ func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorde
 					out = append(out, ratelimit.UsageRow{
 						Realm: r.Realm, UID: r.UID, Model: r.Model,
 						Tokens: r.Tokens, Requests: r.Requests, Errors: r.Errors, Credits: r.Credits,
-						FirstAt: r.FirstAt,
+						CreditSamples: r.CreditSamples, FirstAt: r.FirstAt,
 					})
 				}
 				return out
@@ -100,7 +121,7 @@ func newModelLimitsTracker(p *pool.Pool, up *upstream.Client, rec *usage.Recorde
 					out = append(out, ratelimit.UsageRow{
 						Realm: r.Realm, UID: r.UID, Model: r.Model,
 						Tokens: r.Tokens, Requests: r.Requests, Errors: r.Errors, Credits: r.Credits,
-						FirstAt: r.FirstAt,
+						CreditSamples: r.CreditSamples, FirstAt: r.FirstAt,
 					})
 				}
 				return out

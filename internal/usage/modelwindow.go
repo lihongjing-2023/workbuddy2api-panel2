@@ -19,6 +19,9 @@ type ModelUsage struct {
 	Requests int64   `json:"requests"`
 	Errors   int64   `json:"errors"`
 	Credits  float64 `json:"credits"`
+	// CreditSamples 是窗口内真正观测到 usage.credit 的请求数。0 表示没有积分样本，
+	// 面板必须显示「—」而不是把 0 当成「没花积分」。
+	CreditSamples int64 `json:"credit_samples"`
 	// FirstAt 是窗口内最早一笔消耗所在的整点桶起点（近似值）。
 	//
 	// 模型限流映射要靠它推窗口边界（上游窗口从该号该模型第一次请求起算），桶只有整点
@@ -72,7 +75,9 @@ func (r *Recorder) ModelWindow(w Window) []ModelUsage {
 		key := modelUsageKey{
 			realm: strings.ToLower(strings.TrimSpace(b.Realm)),
 			uid:   b.UID,
-			model: canonicalUsageModel(b.Model),
+			// 归并口径与 /panel/api/usage 的 ByModel 一致（同一个上游模型不该
+			// 因为调用名不同在两处被拆成两行）。
+			model: r.statsModel(b.Realm, b.Model),
 		}
 		// 值类型累加：桶数多、并发低，指针 map 换不来什么，反而多一层解引用与生命周期。
 		cur := agg[key]
@@ -80,6 +85,7 @@ func (r *Recorder) ModelWindow(w Window) []ModelUsage {
 		cur.Requests += b.Req
 		cur.Errors += b.Err
 		cur.Credits += b.CR
+		cur.CreditSamples += b.CRN
 		if hasTS && (cur.FirstAt.IsZero() || ts.Before(cur.FirstAt)) {
 			cur.FirstAt = ts
 		}

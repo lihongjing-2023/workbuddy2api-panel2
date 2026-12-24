@@ -89,12 +89,25 @@ type Status struct {
 	// 所以真实值必须保留；但 /status 的 credits 语义是「当前可用量」，禁用号必须报 0
 	// —— 否则面板顶部的积分总计会把死钱算进可用额度。两者都要，故分开。
 	CreditsRaw int64 `json:"credits_raw,omitempty"`
+	// DailyCreditSpent / DailyCreditLimit / DailyCreditCapped 每账号每日积分预算
+	// （config pool.daily_credit_limit）。Spent = 当日累计实扣 usage.credit（跨模型
+	// 求和，CST 自然日切日）；Limit = 配置值（0 = 未启用）；Capped = Limit > 0 且
+	// Spent >= Limit——此时该号不参与选号（粘性路径解绑换号），次日 0 点恢复。
+	// 上游插件 dsh-free-egg-credits 直接读这三个键渲染「已用/上限」，别改名。
+	// 不加 omitempty：与 credits / consecutive_fails 同口径，零值也要显式出现，
+	// 否则消费方分不清「0」与「这个网关没这个功能」。
+	DailyCreditSpent  float64 `json:"daily_credit_spent"`
+	DailyCreditLimit  float64 `json:"daily_credit_limit"`
+	DailyCreditCapped bool    `json:"daily_credit_capped"`
 	// LatencyEWMA 账号级首字节耗时指数加权平均（毫秒，0 = 尚无样本）。
 	// 只为可观测：选号降权用的是内部值，这里透出便于验证「慢号是否真被压下去」。
 	LatencyEWMA int64 `json:"latency_ewma,omitempty"`
 	// ReserveBlocked 是否因「保留积分」停牌（余额已知且 <= 阈值）：账号仍在池中、
 	// 照常跑定时任务，只是不接单。阈值 0 / 余额未知 → false。
 	ReserveBlocked bool `json:"reserve_blocked,omitempty"`
+	// ReserveThreshold 该号当前生效的保留积分阈值（uid 覆盖 > 域 > 全局；0 = 不拦）。
+	// 与 Priority/Share 同款自证字段：uid 打错时这里不会等于配置值。
+	ReserveThreshold int64 `json:"reserve_threshold,omitempty"`
 	// SessionDeadFails 连续 12153（ErrSessionDead）计数，即「离禁用还差几次」的进度。
 	// 此前只落 state.json 不透出：上游批量注销会话后号已不可用，面板仍显示「可用」，
 	// 要等每日保活连败满阈（≈3 天）才转 disabled（issue #215 复盘）。
@@ -103,6 +116,10 @@ type Status struct {
 	// 与 session_dead_fails 的差别是「还有救没救」：那个还能靠重登/重试恢复，
 	// 这个从置位起就只剩 access token 的自然寿命，到期即断服（issue #296）。
 	RenewDead bool `json:"renew_dead,omitempty"`
+	// RenewDeadKind 判死种类（revoked / expired / invalid_grant / 12153 / gateway401 /
+	// unknown，见 upstream.RefreshDeadKind）。运维据此区分「等窗口过了重登就行」与
+	// 「这个号彻底废了」（issue #370）。
+	RenewDeadKind string `json:"renew_dead_kind,omitempty"`
 	// AccessExpires access token 到期时刻（零值 = 未知）。RenewDead 时它就是断服时刻，
 	// 面板据此倒计时——「还剩 15 天且救不回来」与「还剩 15 天且能自动续」是两种决策。
 	AccessExpires time.Time `json:"access_expires,omitempty"`
@@ -165,7 +182,8 @@ type Status struct {
 	// 「授权/session 终态，需人工 revive」，paused 是「运维临时让位」（多号轮换场景），
 	// 账号本身健康，只是暂不接流量。（吸收上游 fd835df）
 	Paused          bool      `json:"paused,omitempty"`
-	Group           string    `json:"group,omitempty"` // 运维分组标签（空 = 未分组），见 entry.group
+	Group           string    `json:"group,omitempty"`  // 运维分组标签（空 = 未分组），见 entry.group
+	Remark          string    `json:"remark,omitempty"` // 运维备注（空 = 无备注），见 entry.remark
 	SuccessCount    int64     `json:"success_count,omitempty"`
 	ErrTotal        int64     `json:"err_total,omitempty"`
 	LastSuccessTime time.Time `json:"last_success,omitempty"`
@@ -185,7 +203,11 @@ type Status struct {
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	DegradeUntil     time.Time `json:"degrade_until,omitempty"` // 连败降权截止（非零且未过 = 降权中）
 	// 运行态（不持久化）：在途请求数 + 熔断器状态。
-	InFlight     int       `json:"in_flight"`
+	InFlight int `json:"in_flight"`
+	// InFlightMax 单账号在途上限（按 realm 分档，见 inFlightLimit）。
+	// 0/负 = 不限。透出给面板是为了让「在途 3」有意义 —— 光看 3 不知道离满还有多远，
+	// 也不明白「为什么这个号突然分不到流量」（撞满被 selectable 排除）。
+	InFlightMax  int       `json:"in_flight_max"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
 }
@@ -272,6 +294,12 @@ type entry struct {
 	// ∈ [-0.5, 0.5)。没有它时 10 次 0.1 级扣费会被逐次四舍五入吞掉（余额虚高）。
 	creditsRemainder float64
 	creditsTotal     int64 // 积分总额度（UserResource 聚合；0 = 未知）
+	// dailySpent / dailyDay 账号当日累计实扣积分（跨模型求和）与该计数所属的上游
+	// 自然日（cst.Day，形如 2026-12-09）。只有 NoteModelCost 写（持 p.mu），读侧
+	// 只比较日期字符串——跨天就当 0，不在这里做清零写操作。持久化
+	// （stateAccount.DailyCreditSpent/Day）：重启后当天已用不归零，否则重启即绕过预算。
+	dailySpent float64
+	dailyDay   string
 	// creditsExpiring 配置窗口内即将过期的可用积分子集，是 credits 的一部分。
 	// creditsEarliestExpiry / creditsEarliestRemaining 是全部未来到期批次中的最早一批；
 	// 两者均由签到/余额刷新更新，供 earliest-expiry 路由和状态观测使用。
@@ -299,7 +327,10 @@ type entry struct {
 	paused bool
 	// group 运维自定义分组标签（面板手填，纯管理维度：不参与选号 / 计费 / 鉴权，
 	// 只用于面板按组筛选与组内批量操作）。空 = 未分组。持久化（state.json）。
-	group  string
+	group string
+	// remark 帐号备注（面板手填，纯管理维度：不参与选号 / 计费 / 鉴权）。
+	// 落 state.json，跨浏览器保留；空 = 无备注。
+	remark string
 	reason string
 	// 模型规则（面板「模型规则」页）：一批模型的黑/白名单，挂到账号上即刻影响选号。
 	// ruleIDs 是持久化的引用（落 state.json）；*Deny/*Allow 是 recomputeRulesLocked
@@ -313,6 +344,10 @@ type entry struct {
 	// 「什么时候被禁的」——同样一句 401，是刚刚发生还是挂了一周，处置完全不同。
 	disabledAt time.Time
 	lastUsed   time.Time // 最近被选中时刻（防并发撞号）
+	// dispatchAt 本账号下一次允许出站的时刻（账号级出站节拍，见 pool.go 的
+	// DispatchWait / reserveDispatch）。只由 reserveDispatch 在 p.dispatchMu 下读写；
+	// 运行态，不持久化（state.json 走 stateAccount，不序列化 entry 本体）。
+	dispatchAt time.Time
 	// usedSeq 单调递增的选中序号：每次被 pick 选中时取 p.pickSeq 自增值。
 	// Windows 等平台 time.Now() 精度有限（~0.5ms），高并发/快速连续选号时多个
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
@@ -367,6 +402,10 @@ type entry struct {
 	// 再也续不上」——access token 到期即断服，期间没有任何自动续期路径（issue #296）。
 	// 运行态不持久化：重启后下一轮余额刷新（5m）会重新置位，为此改 state 结构不值。
 	renewDead bool
+	// renewDeadKind 判死的种类（upstream.RefreshDeadKind：revoked / expired /
+	// invalid_grant / 12153 / gateway401 / unknown）。运维据此区分「等窗口过了重登就行」
+	// 与「这个号彻底废了」（issue #370）。与 renewDead 同生命周期，同样不持久化。
+	renewDeadKind string
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
@@ -620,6 +659,7 @@ type stateAccount struct {
 	Disabled         bool    `json:"disabled"`
 	Paused           bool    `json:"paused,omitempty"`
 	Group            string  `json:"group,omitempty"`
+	Remark           string  `json:"remark,omitempty"`
 	// ModelRules 该账号挂的模型规则 id（持久化；规则本体在 stateFile.ModelRules）。
 	ModelRules   []string  `json:"model_rules,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
@@ -667,6 +707,10 @@ type stateAccount struct {
 	// CreditsExpiryBuckets 全部未来到期批次按自然日聚合。持久化后重启即可用完整
 	// 快照渲染首页卡片；恢复时惰性剔除已过期/零剩余条目。
 	CreditsExpiryBuckets []ExpiryBucket `json:"credits_expiry_buckets,omitempty"`
+	// DailyCreditSpent / DailyCreditDay 当日累计实扣积分与所属自然日（见 entry.dailySpent）。
+	// 只落当天，跨天的旧账不写不恢复——重启不该把昨天的用量带进今天。
+	DailyCreditSpent float64 `json:"daily_credit_spent,omitempty"`
+	DailyCreditDay   string  `json:"daily_credit_day,omitempty"`
 	// ModelCooldowns 模型级独立冷却表（model → 冷却记录：6004 重置墙钟 / 11102
 	// 负缓存退避）。持久化：6004 对齐上游重置墙钟后单模型冷却可长达数小时，
 	// 跨重启是常态；不持久化会导致 healthyForModel 重启失忆、重新踩雷区。

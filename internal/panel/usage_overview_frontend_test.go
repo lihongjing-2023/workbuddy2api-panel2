@@ -31,9 +31,13 @@ vm.createContext(ctx);
 // 切片外的依赖以桩代之：模块级状态、时区/备注/图表与两个缓存格式化函数。
 vm.runInContext(
   'let usDim="account", usCreditDim="account", usSort="total", usageData=null;' +
+  'var tokenUnitStyle="english";' +
   'function trangeLabel(){ return "近7天"; }' +
   'function remarkName(u, h){ return h; }' +
+  'function remarkNameWithUID(u, h){ return h; }' +
+  'function remarkOf(){ return ""; }' +
   'function renderUsageChart(){ }' +
+  'function renderUsageSpeedChart(){ }' +
   // renderUsage 末尾还会填按小时表，那个函数在切片之外（切片止于 renderUsageChart 注释）。
   'function renderUsageHours(){ }' +
   'function fmtHit(){ return "—"; }' +
@@ -55,6 +59,11 @@ out.emptyStats = els.usStats.innerHTML;
 
 run('dirtyOk', () => ctx.renderUsage({ totals: { requests: '3', cache_hit_tokens: '7200', cache_miss_tokens: 'x' } }));
 out.dirtyStats = els.usStats.innerHTML;
+
+// 有请求但上游没回 usage.credit：副标题必须说清是「上游未回积分」，
+// 不能和「本区间无请求」混成同一句话（issue #375）。
+run('noCreditOk', () => ctx.renderUsage({ totals: { requests: 5, total_tokens: 50 } }));
+out.noCreditStats = els.usStats.innerHTML;
 console.log(JSON.stringify(out));
 `
 
@@ -77,12 +86,14 @@ func TestUsageOverviewCacheHitKPI(t *testing.T) {
 		t.Fatalf("usage overview node test failed: %v\n%s", err, raw)
 	}
 	var out struct {
-		SampleOk    bool   `json:"sampleOk"`
-		SampleStats string `json:"sampleStats"`
-		EmptyOk     bool   `json:"emptyOk"`
-		EmptyStats  string `json:"emptyStats"`
-		DirtyOk     bool   `json:"dirtyOk"`
-		DirtyStats  string `json:"dirtyStats"`
+		SampleOk      bool   `json:"sampleOk"`
+		SampleStats   string `json:"sampleStats"`
+		EmptyOk       bool   `json:"emptyOk"`
+		EmptyStats    string `json:"emptyStats"`
+		DirtyOk       bool   `json:"dirtyOk"`
+		DirtyStats    string `json:"dirtyStats"`
+		NoCreditOk    bool   `json:"noCreditOk"`
+		NoCreditStats string `json:"noCreditStats"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("解析 node 输出失败: %v\n%s", err, raw)
@@ -94,6 +105,7 @@ func TestUsageOverviewCacheHitKPI(t *testing.T) {
 		{out.SampleOk, "正常样本渲染抛异常"},
 		{out.EmptyOk, "空 totals 渲染抛异常"},
 		{out.DirtyOk, "字符串脏值渲染抛异常"},
+		{out.NoCreditOk, "有请求无积分样本渲染抛异常"},
 	} {
 		if !c.ok {
 			t.Fatalf("renderUsage %s", c.msg)
@@ -122,13 +134,26 @@ func TestUsageOverviewCacheHitKPI(t *testing.T) {
 	iTotal := strings.Index(stats, ">总 token<")
 	iCredit := strings.Index(stats, ">总积分<")
 	iHit := strings.Index(stats, ">平均缓存命中率<")
-	iPrompt := strings.Index(stats, ">prompt<")
+	// 标题带中文括注（prompt（输入））：纯英文对中文用户不直观，但术语本身要保留
+	// 以便与日志/API 字段（prompt_tokens）对照，所以是「英文 + 括注」而非直接汉化。
+	iPrompt := strings.Index(stats, ">prompt（输入）<")
+	if !strings.Contains(stats, ">completion（输出）<") {
+		t.Fatalf("completion 卡也应带中文括注：\n%s", stats)
+	}
 	if !(iReq >= 0 && iReq < iTotal && iTotal < iCredit && iCredit < iHit && iHit < iPrompt) {
 		t.Fatalf("卡片顺序应为 请求数 → 总 token → 积分 → 平均缓存命中率 → prompt:\n%s", stats)
 	}
 
-	if !strings.Contains(out.EmptyStats, "无样本") {
-		t.Fatalf("无积分样本时应提示「无样本」而不是伪造 0:\n%s", out.EmptyStats)
+	// 无请求与「有请求但上游没回积分」必须显示成两句不同的话：
+	// 前者是本区间没流量，后者是统计缺口，用户据此才知道该查哪一头。
+	if !strings.Contains(out.EmptyStats, "本区间无请求") {
+		t.Fatalf("空 totals 时应提示「本区间无请求」而不是笼统的「无样本」:\n%s", out.EmptyStats)
+	}
+	if !strings.Contains(out.NoCreditStats, "有请求·上游未回积分") {
+		t.Fatalf("有请求但无积分样本时应提示「上游未回积分」:\n%s", out.NoCreditStats)
+	}
+	if strings.Contains(out.NoCreditStats, "本区间无请求") {
+		t.Fatalf("有请求时不得说「本区间无请求」:\n%s", out.NoCreditStats)
 	}
 	if !strings.Contains(out.EmptyStats, "无缓存观测样本") || !strings.Contains(out.EmptyStats, ">—<") {
 		t.Fatalf("无样本时应显示占位 — 与「无缓存观测样本」:\n%s", out.EmptyStats)

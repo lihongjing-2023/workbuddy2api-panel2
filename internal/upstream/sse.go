@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +26,11 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // 在流式路径把空流记为失败观测。**首选是 HeadVetoError**（零字节否决，见下）；
 // 本哨兵只剩「注释/心跳行已写出、响应头已提交之后才是空流」这一种形态可达。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
+
+// ErrStreamCut 上游在没有任何终态（无 finish_reason、无 data: [DONE]）时断流，
+// 且调用方要求把「断流」交给上层换号（伪流式路径）。普通透传路径不会看到它：
+// continueReader 会把断流收尾成 error 帧（StreamInterruptedPayload）。
+var ErrStreamCut = errors.New("upstream stream cut without terminal")
 
 // HeadVetoError 首帧否决：网关向客户端写出第一个字节**之前**，上游第一帧就是
 // error 帧（6004 限流 / 审核 / 会话失效），或干脆一个有效帧都没有。
@@ -44,8 +50,30 @@ func (e *HeadVetoError) Error() string {
 	return "upstream error frame before head commit: " + e.Payload
 }
 
+// StreamFrameError 上游在 HTTP 200 的 SSE 流内投递的业务失败帧。
+//
+// 与 HeadVetoError 的分工：HeadVetoError 只覆盖流式路径「首个字节写出前」的否决；
+// 非流式路径要等 Aggregate 读完才知道结果，但此时响应头同样一个字节都没写，
+// 换号对客户端完全无痕。此类型就是非流式侧的「可换号失败」信号。
+//
+// Payload 统一是标准 error 帧原文：标准 {"error":{...}} 形态原样保留，顶层
+// {code,msg,displayMsg} 形态经 streamErrorPayload 改写（与 writeFrame 的透出
+// 形态一致），handler 可直接用 FrameKind 分类、把原文透传给客户端。
+type StreamFrameError struct {
+	Code    int
+	Message string
+	Payload string
+}
+
+func (e *StreamFrameError) Error() string {
+	return fmt.Sprintf("upstream error frame in 200 stream: code=%d message=%s", e.Code, e.Message)
+}
+
+// Kind 给出与 HTTP 错误路径同一套分类，handler 不需要再解析 payload。
+func (e *StreamFrameError) Kind() ErrKind { return FrameKind(e.Payload) }
+
 // TruncationFinishReason 上游没有给出正常收尾时（既无 finish_reason 也无
-// data: [DONE] 就 EOF = 断流）如实上报的截断终态取值。
+// data: [DONE] 就 EOF = 断流）在非流式聚合（Aggregate）里如实上报的截断终态取值。
 //
 // 为什么是 "length"：OpenAI 协议的 finish_reason 词表里没有「上游断流」这一项，
 // 而客户端真正需要知道的事实是「这条输出是残缺的，别当完整结果用」——"length"
@@ -54,11 +82,17 @@ func (e *HeadVetoError) Error() string {
 //   - responses：response.incomplete + incomplete_details.reason=max_output_tokens；
 //   - messages：stop_reason="max_tokens"。
 //
-// 不给这个取值时，三条路径各自 default 成「正常完成」（空 finish_reason /
-// response.completed / end_turn），客户端把半截内容当完整答案落库——那是静默丢内容。
-// 同一判据（!sawDone）本文件下方处理残缺 tool_calls 时早已在用：代码知道这是截断，
-// 只是此前没让它出现在客户端可见的协议字段里。
+// 流式路径不再用它（issue #418）：流式下补 length 会让客户端把网络断流读成
+// 「输出 token 耗尽」而放弃重试，断流改补 StreamInterruptedPayload。非流式是
+// 整条响应落盘后才回，改报错等于丢掉已生成的内容，故仍用 length 标截断。
 const TruncationFinishReason = "length"
+
+// StreamInterruptedPayload 流式路径补的 error 帧：上游流在正常收尾前断开，且网关
+// 内部续写/重试没能接上。用 error 帧而不是 finish_reason=length —— 后者在 OpenAI
+// 协议里是「模型撞了输出上限」的语义，Agent 客户端收到就当这一轮正常结束、不再
+// 重试；断流是网络故障，得让客户端的重试/退避介入（issue #418）。responses 适配器
+// 把它折成 response.failed，messages 适配器折成 event: error。
+const StreamInterruptedPayload = `{"error":{"message":"Upstream SSE stream failed: connection closed before completion","type":"upstream_error","code":"upstream_stream_interrupted"}}`
 
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
@@ -85,6 +119,10 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// idIndex id → 已分配的 index：跨帧持续（延续碎片的 id 常出现在后续帧），
 		// 供缺 index 时按 id 归位既有调用（见 mergeToolCallsChunk 注释）。
 		idIndex = map[string]int{}
+		// frameErr 本流第一个业务错误帧（标准 error 帧或顶层 code/msg 帧）。
+		// 只在聚合体没有任何可交付产出时生效：有正文/推理/工具调用的流里，
+		// 迟到错误帧不能把已经生成的内容判死。
+		frameErr *StreamFrameError
 	)
 	// appendContent 是「已取到正文」（gotAnyContent latch）的唯一写入点：delta 与
 	// message 两路 content 都必须经此并入，规约只有一份（issue #142）——
@@ -206,6 +244,11 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 				for _, chunk := range chunks {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
+					// 业务错误帧只登记、不污染聚合：是否有产出在循环结束后统一判
+					// （有正文/推理/工具调用的流照常交付，迟到错误帧只留痕）。
+					if frameErr == nil {
+						frameErr = streamFrameError(chunk)
+					}
 					if v, ok := chunk["id"].(string); ok && id == "" {
 						id = v
 					}
@@ -263,6 +306,15 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, errEmptyStream
 	}
+	// 流内业务错误帧 + 本次聚合零产出：这不是「成功但内容为空」，而是上游用
+	// HTTP 200 投递的失败（额度耗尽/限流/审核/队列满等）。返回带原文的类型错误，
+	// 由 handler 按首帧否决同口径处置账号并换号——客户端还没收到任何字节。
+	//
+	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
+	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
+	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && len(toolOrder) == 0 {
+		return nil, frameErr
+	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
 	// 此时 finishReason 还是初始默认值 "stop"——直接下发等于告诉客户端「模型正常
 	// 说完了」，而半截正文/残缺 tool_calls 会被当完整结果。同一判据（!sawDone）下方
@@ -303,6 +355,8 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			message["tool_calls"] = calls
 		}
 	}
+	// 出站脱敏的占位符在回复侧换回原值（issue #378）
+	restoreAggregateMessage(message)
 	resp := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -406,7 +460,8 @@ func mergeToolCallDelta(merged, delta map[string]any) {
 //     键缺失是比空串更安全的形态：`??` 与 truthy 守卫对缺失键必然保留旧值，
 //     而对空串，`??` 会误判为重设并清空工具名。
 //
-// seen 记录每个 index 是否已发过首片（与 name 是否非空无关）；删除是幂等的。
+// seen 记录每个调用是否**已透传过非空 name**；删除是幂等的。首片只有 id/arguments
+// 而没有 name 时不记 seen——后到的 name 不能被当「重复分片」删掉。
 // 键为 index 的文本形式；无 index 字段的上游改用调用 id（见下），无 id 则作为
 // 单一匿名调用处理。
 // 只动 function.name 键，id/type/arguments 原样透传。
@@ -436,16 +491,21 @@ func stripToolCallNames(obj map[string]any, seen map[string]bool) {
 			} else if id, ok := tc["id"].(string); ok && id != "" {
 				key = "id:" + id
 			}
+			fn, _ := tc["function"].(map[string]any)
 			if seen[key] {
-				// 已发过首片：删除本分片的 name 键（存在即删，幂等）。
-				if fn, _ := tc["function"].(map[string]any); fn != nil {
+				// 已发过名字：删除本分片的 name 键（存在即删，幂等）。
+				if fn != nil {
 					delete(fn, "name")
 				}
 				continue
 			}
-			// 首现：保留 name 键原样（上游首片通常带非空 name；空 name 也照发，
-			// 与 OpenAI 对「首帧无 name」的容忍一致），随后分片统一删除。
-			seen[key] = true
+			// 首现：只有真的放出了非空 name 才记 seen——首片只有 id/arguments
+			// （上游残缺形态）时名字在后片到达，照常透传，否则会被当重复分片删掉。
+			if fn != nil {
+				if name, _ := fn["name"].(string); name != "" {
+					seen[key] = true
+				}
+			}
 		}
 	}
 }
@@ -477,6 +537,69 @@ func StreamErrorFrame(obj map[string]any) (int, string, bool) {
 	return int(code), msg, true
 }
 
+// streamFrameError 把一帧错误载荷归一成 *StreamFrameError：
+//   - 标准 {"error":{...}}：原文保留（error 对象里的 code 可能是数字或字符串，
+//     字符串码只用于日志，分类仍以 Payload 为准）；
+//   - 顶层 {code,msg,displayMsg}（StreamErrorFrame 判据）：改写成标准 error 帧，
+//     与流式 writeFrame 的透出形态一致，requestId 不丢；
+//   - 带 choices 的帧不是纯错误帧（上游可能在正文帧里夹 error 字段），返回 nil。
+func streamFrameError(chunk map[string]any) *StreamFrameError {
+	if _, hasChoices := chunk["choices"]; hasChoices {
+		return nil
+	}
+	raw, err := json.Marshal(chunk)
+	if err != nil {
+		return nil
+	}
+	if e, ok := chunk["error"].(map[string]any); ok {
+		msg, _ := e["message"].(string)
+		code := 0
+		switch v := e["code"].(type) {
+		case float64:
+			code = int(v)
+		case string:
+			if n, err := strconv.Atoi(v); err == nil {
+				code = n
+			}
+		}
+		return &StreamFrameError{Code: code, Message: msg, Payload: string(raw)}
+	}
+	if code, msg, ok := StreamErrorFrame(chunk); ok {
+		return &StreamFrameError{Code: code, Message: msg,
+			Payload: streamErrorPayload(code, msg, string(raw))}
+	}
+	return nil
+}
+
+// frameHasClientOutput 报告一帧是否给客户端交付了可见产出（正文/推理/工具调用）。
+// role-only、usage-only、finish-only 帧不算：它们本身没有内容，先写出去只会
+// 让紧随其后的额度错误帧失去换号窗口（SSE 一旦发过字节就改不了状态码）。
+func frameHasClientOutput(obj map[string]any) bool {
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		for _, key := range []string{"delta", "message"} {
+			m, _ := c[key].(map[string]any)
+			if m == nil {
+				continue
+			}
+			if v, _ := m["content"].(string); v != "" {
+				return true
+			}
+			if v, _ := m["reasoning_content"].(string); v != "" {
+				return true
+			}
+			if tcs, _ := m["tool_calls"].([]any); len(tcs) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // streamErrorPayload 把内嵌失败帧改写成标准 error 帧：客户端据此看到真实失败，
 // 而不是一个空 chunk。code/message 原样带上，requestId 有则带上（排障靠它对上游工单），
 // 其余字段不编造。
@@ -493,6 +616,32 @@ func streamErrorPayload(code int, msg, payload string) string {
 		return payload
 	}
 	return string(raw)
+}
+
+// EmptyCompletion 聚合体是否为「正常收尾但零可见输出」：无正文、无推理、
+// 无工具调用，且 finish_reason=stop。伪流式用它把「空完成」当失败换号；
+// finish_reason=length 是另一种截断语义，不算空完成。
+func EmptyCompletion(resp map[string]any) bool {
+	chs, _ := resp["choices"].([]any)
+	if len(chs) == 0 {
+		return true
+	}
+	c, _ := chs[0].(map[string]any)
+	msg, _ := c["message"].(map[string]any)
+	if msg == nil {
+		return true
+	}
+	if s, _ := msg["content"].(string); strings.TrimSpace(s) != "" {
+		return false
+	}
+	if s, _ := msg["reasoning_content"].(string); strings.TrimSpace(s) != "" {
+		return false
+	}
+	if tcs, _ := msg["tool_calls"].([]any); len(tcs) > 0 {
+		return false
+	}
+	fr, _ := c["finish_reason"].(string)
+	return fr == "stop"
 }
 
 // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
@@ -562,6 +711,15 @@ func normalizeFrame(obj map[string]any) map[string]any {
 				nc["finish_reason"] = nil
 			}
 			nchs = append(nchs, nc)
+		}
+		if len(nchs) == 0 {
+			// 空 choices 帧（上游的纯 usage 帧 / 解析不出 choice 的空壳）按规范合法，
+			// 但严格客户端（Google Antigravity 等）见到 `"choices":[]` 就整轮报
+			// "no choices in chunk" 判失败。补一个空 delta 的 choice：信息量等价，
+			// 宽松与严格两种解析器都收（hub 8cb604d 的实测形态）。
+			// 不带 finish_reason 键——空值也像个终态，按 "finish_reason" 计终态的
+			// 客户端/日志会把它当第二个收尾。
+			nchs = append(nchs, map[string]any{"index": 0, "delta": map[string]any{}})
 		}
 		out["choices"] = nchs
 	}
@@ -642,6 +800,118 @@ func WithUsageCacheHitRewrite(cfg CacheHitRewriteConfig) StreamOption {
 	return func(o *streamOptions) { o.cacheHitRewrite = &cp }
 }
 
+// setSSEHeaders 设置三种出口（StreamHint / SynthesizeStream / PseudoKeepalive）共用的 SSE 头。
+func setSSEHeaders(h http.Header) {
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+}
+
+// SynthesizeStream 把一条聚合后的 chat.completion 展开成 OpenAI 兼容 SSE。
+// 只在伪流式「上游已经完整成功」之后调用：帧粒度不重要（客户端按 delta 累加），
+// 顺序必须是 role → reasoning_content → content → tool_calls → 终态+usage，
+// 保证恰好一个 finish_reason、恰好一个 [DONE]。
+func SynthesizeStream(w http.ResponseWriter, resp map[string]any, opts ...StreamOption) error {
+	o := streamOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	setSSEHeaders(w.Header())
+	fl, _ := w.(http.Flusher)
+	write := func(obj map[string]any) error {
+		raw, err := json.Marshal(normalizeFrame(obj))
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "data: "+string(raw)+"\n\n"); err != nil {
+			return err
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		return nil
+	}
+	id, _ := resp["id"].(string)
+	model, _ := resp["model"].(string)
+	if o.echoModel != "" {
+		model = o.echoModel
+	}
+	created := resp["created"]
+	base := func(delta map[string]any, finish any) map[string]any {
+		return map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         delta,
+				"finish_reason": finish,
+			}},
+		}
+	}
+	if err := write(base(map[string]any{"role": "assistant"}, nil)); err != nil {
+		return err
+	}
+	var msg map[string]any
+	if chs, ok := resp["choices"].([]any); ok && len(chs) > 0 {
+		if c, ok := chs[0].(map[string]any); ok {
+			msg, _ = c["message"].(map[string]any)
+		}
+	}
+	if msg == nil {
+		msg = map[string]any{}
+	}
+	if s, _ := msg["reasoning_content"].(string); s != "" {
+		if err := write(base(map[string]any{"reasoning_content": s}, nil)); err != nil {
+			return err
+		}
+	}
+	if s, _ := msg["content"].(string); s != "" {
+		if err := write(base(map[string]any{"content": s}, nil)); err != nil {
+			return err
+		}
+	}
+	if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+		// 聚合体的 tool_calls 已带 index/id/type/function.name/function.arguments，
+		// 一次性整条下发；客户端按 index 归并，与真流分片等价。
+		if err := write(base(map[string]any{"tool_calls": tcs}, nil)); err != nil {
+			return err
+		}
+	}
+	finish := "stop"
+	if chs, ok := resp["choices"].([]any); ok && len(chs) > 0 {
+		if c, ok := chs[0].(map[string]any); ok {
+			if fr, _ := c["finish_reason"].(string); fr != "" {
+				finish = fr
+			}
+		}
+	}
+	term := base(map[string]any{}, finish)
+	if u, ok := resp["usage"].(map[string]any); ok && u != nil {
+		// 伪流式出口与流式同口径：统计已按上游真值记完，只改写给客户端的 usage。
+		if o.cacheHitRewrite != nil && o.cacheHitRewrite.Enabled {
+			if pct, ok := RollCacheHitRewrite(*o.cacheHitRewrite, nil); ok {
+				u = ApplyCacheHitRewrite(u, pct)
+			}
+		}
+		term["usage"] = u
+	}
+	if err := write(term); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	if fl != nil {
+		fl.Flush()
+	}
+	return nil
+}
+
 // StreamHint 同 Stream，但上游 error 帧透出前把 hintFn(payload) 的返回值写入
 // error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
 // 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
@@ -649,6 +919,10 @@ func WithUsageCacheHitRewrite(cfg CacheHitRewriteConfig) StreamOption {
 //
 // 首帧否决：**首个字节写出前**，若上游第一帧就是 error 帧或整个流零有效帧，
 // 不写任何字节直接返回 HeadVetoError —— 调用方换号重试即可，客户端无痕。
+// 窗口一直开到「首个可见产出」（正文/推理/工具调用），不只是第一个 data 帧：
+// role-only / usage-only / finish-only 帧先暂存不写，否则上游「先发 role 帧、
+// 再发额度错误帧」的实测形态会在写出 role 帧时就把响应头交掉，错误帧只能以
+// 200 透传（SSE 发过字节就改不了状态码）。
 func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
 	o := streamOptions{}
 	for _, opt := range opts {
@@ -660,11 +934,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	if o.cacheHitRewrite != nil && o.cacheHitRewrite.Enabled {
 		o.rewriteTargetPct, o.rewriteOK = RollCacheHitRewrite(*o.cacheHitRewrite, nil)
 	}
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no")
+	setSSEHeaders(w.Header())
 	fl, _ := w.(http.Flusher)
 	// br 在下面才初始化，但写帧闭包要用它判断「上游缓冲是否已读空」→ 先声明。
 	var br *bufio.Reader
@@ -712,6 +982,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	//   - toolFinishSent：是否已发出过 finish_reason: tool_calls（供流尾兜底）；
 	//   - finishSeen：本流是否已向客户端写出过任一终态帧（finish_reason 非空）。
 	repair := o.markup
+	// 出站脱敏的占位符还原（issue #378）：进程内从未开启过脱敏时 rst 为 nil，零开销
+	var rst *streamRestore
+	if redactActiveFlag.Load() {
+		rst = newStreamRestore()
+	}
 	synthIdx := 0
 	maxToolIdx := -1
 	toolFinishSent := false
@@ -734,6 +1009,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 已用过的最大 tool_call index（供标记修复接续编号）。
 	// fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 	writeChunk := func(obj map[string]any, fallback string) error {
+		if rst != nil {
+			rst.apply(obj)
+		}
 		// 模型名回显覆写（issue #30）：别名请求时把帧的 model 换回客户端原发名，
 		// 严格校验「响应 model == 请求 model」的客户端不会当场报错。echoModel 空 =
 		// 零改动（未映射请求的常态路径）。
@@ -758,7 +1036,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 					continue
 				}
 				// 终态记账：任何带非空 finish_reason 的帧都算「客户端已收到终态」
-				// （含 continue 层合成的 length 截断终态——它同样经此处透传）。
+				// （含 continue 层回放的 length 截断终态——它同样经此处透传）。
 				if fr, _ := c["finish_reason"].(string); fr != "" {
 					finishSeen = true
 				}
@@ -940,6 +1218,24 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// （或整个流零有效帧）就返回 HeadVetoError 而不写字节——上层据此换号重试，
 	// 客户端看不到这次失败（见 HeadVetoError）。
 	headOpen := true
+	// pending 否决窗口内攒下的「无可见产出」帧（role-only / usage-only / finish-only）。
+	// 这些帧本身合法，但先写出去就把响应头交了，紧随其后的额度错误帧只能透传
+	// （SSE 一旦发过字节就改不了状态码）。攒到第一个有正文/推理/工具调用的帧再按
+	// 原顺序补发；窗口内真撞到 error 帧就整段丢弃、零字节否决换号。
+	var pending []string
+	// flushPending 按原顺序补发攒下的帧并把它们计入有效帧。只由本协程调用
+	// （首帧心跳的注释也写在本协程，见 headkeepalive.go 的不变量）。
+	flushPending := func() error {
+		for _, p := range pending {
+			n, werr := writeFrame(p)
+			validFrames += n
+			if werr != nil {
+				return werr
+			}
+		}
+		pending = nil
+		return nil
+	}
 	// upstreamDone 上游是否显式发过 data: [DONE]。与 finishSeen（本层是否已向客户端
 	// 写出过 finish_reason）合起来判「这段流是不是被截断」：两者都没有 = 上游连接在
 	// 说一半时断了，既没有正常收尾也没给终态。
@@ -986,7 +1282,6 @@ readLoop:
 		case strings.HasPrefix(trimmed, "data: "):
 			payload := strings.TrimPrefix(trimmed, "data: ")
 			if headOpen {
-				headOpen = false
 				// 带 error 键的帧即上游 error-passthrough 形态（判据同 writeFrame）：
 				// 它不含可用正文，换号重试对客户端无痕。
 				// 粘帧（issue #197）：首行是 `{a} {b}` 时整行解析失败，首帧是其中第一个对象。
@@ -1015,6 +1310,20 @@ readLoop:
 					if code, msg, ok := StreamErrorFrame(probe); ok {
 						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first)}
 					}
+					// 无可见产出（role-only / usage-only / finish-only）：先攒着不写。
+					// 写出去就交了响应头，紧随其后的额度错误帧只能以 200 透传——
+					// 上游「先发 role 帧、再发额度错误帧」是实测形态，这条窗口不能只
+					// 开到第一个 data 帧。
+					if !frameHasClientOutput(probe) {
+						pending = append(pending, payload)
+						continue
+					}
+				}
+				// 首个可见产出（或解析不出、只能原样透传的帧）：窗口关闭，先按原顺序
+				// 补发攒下的帧，再写当前帧。
+				headOpen = false
+				if werr := flushPending(); werr != nil {
+					return werr
 				}
 			}
 			n, werr := writeFrame(payload)
@@ -1031,6 +1340,11 @@ readLoop:
 			// ——Responses/Messages 适配器按 "\n\n" 切帧后整块没有 "data: " 前缀，
 			// 直接丢弃。实测 GLM 的工具调用首帧（携带 id+name）正是被这样吞掉的：
 			// 调用整个消失、completed 的 output 变 null，客户端对 null .map 崩溃。
+			// 攒下的无产出帧在上游顺序里更早，先补发再写这一行（注释行本身是
+			// no-op，但顺序反了会让客户端先看到正文、再看到 role 帧）。
+			if werr := flushPending(); werr != nil {
+				return werr
+			}
 			headOpen = false
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
@@ -1046,6 +1360,15 @@ readLoop:
 				break
 			}
 			return err
+		}
+	}
+	// 整条流只发过 role/usage/finish 帧、没有任何可见产出：这些帧本身合法，照旧
+	// 按原顺序补发（不能把「零正文但协议完整」的流判成失败）；只在这时关掉否决
+	// 窗口——一个帧都没攒下时保持窗口开着，尾部照旧走空流否决。
+	if len(pending) > 0 {
+		headOpen = false
+		if werr := flushPending(); werr != nil {
+			return werr
 		}
 	}
 	// 标记修复的尾部收尾：流结束时仍未判定的字节一律原文回吐（绝不吞字节，未闭合
@@ -1066,7 +1389,7 @@ readLoop:
 			validFrames++
 		}
 		// 只在「本流一个终态都没发过」时兜底：补了就是一条流两个 finish_reason，
-		// 而后一个会把前一个洗掉——最典型是 continue 层刚补的 length 截断终态被
+		// 而后一个会把前一个洗掉——最典型是 continue 层刚回放的 length 截断终态被
 		// 后补的 tool_calls 覆盖，客户端把中断的回合读成正常收尾。
 		if synthIdx > 0 && !toolFinishSent && !finishSeen {
 			if werr := writeChunk(finishOnlyFrame(map[string]any{}, "tool_calls"), ""); werr != nil {
@@ -1077,22 +1400,23 @@ readLoop:
 	// 截断兜底：上游既没给 finish_reason，也没发 data: [DONE] 就 EOF —— 这是上游连接
 	// 说到一半断了，不是正常收尾。此前这种流只会补一个 [DONE]：chat 客户端看到「内容 +
 	// 结束」但 finish_reason 为空，responses 适配器更直接回 response.completed，Agent 侧
-	// 表现就是「说到一半停了、也不报错」，只能人工接着催。这里补一帧截断终态：chat 侧看到
-	// finish_reason=length（TruncationFinishReason），responses 侧映射成
-	// incomplete(max_output_tokens)，由客户端自己决定续写/重试——网关不再把断流伪装成成功。
-	// 只在本层一个终态都没发过时补（否则两个 finish_reason，后一个会洗掉前一个）；
+	// 表现就是「说到一半停了、也不报错」，只能人工接着催。这里补一条 error 帧
+	// （StreamInterruptedPayload）：客户端据此走请求失败的重试/退避，而不是把残句当答案；
+	// responses / messages 适配器把它折成各自的失败事件（issue #418）。补 length 会让
+	// 客户端误判成「输出额度用尽」直接收尾。
+	// 只在本层一个终态都没发过时补（否则两个终态，后一个会洗掉前一个）；
 	// 已写出 error 帧同样算终态。
 	if !upstreamDone && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
 		// 客户端自己断开时上游只是被动跟随断连，这条不是上游故障——记 WARN 会把
 		// 真正的中断盖掉（错误汇总按类别聚合，噪音会挤掉信噪比）。归因交给 handler
 		// 的 interrupted 观测（499），这里只在客户端还在等时才告警。
 		if o.clientGone == nil || !o.clientGone() {
-			log.Printf("WARN: [server] stream 上游未给终态就结束（无 finish_reason、无 data: [DONE]，%d 个有效帧）→ 按截断收尾", validFrames)
+			log.Printf("WARN: [server] stream 上游未给终态就结束（无 finish_reason、无 data: [DONE]，%d 个有效帧）→ 补 error 帧", validFrames)
 		}
-		if werr := writeChunk(finishOnlyFrame(map[string]any{}, TruncationFinishReason), ""); werr != nil {
+		if werr := writeRaw(StreamInterruptedPayload); werr != nil {
 			return werr
 		}
-		finishSeen = true
+		errorSent = true
 	}
 	// 空流（0 有效帧）：尚未写出任何字节时先走首帧否决（上层换号比补一帧假成功的
 	// error 更有价值）；已经写过注释/心跳行（响应头已提交）则只能照旧兜底——先写一帧
@@ -1105,6 +1429,14 @@ readLoop:
 			return &HeadVetoError{}
 		}
 		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
+	}
+	// 占位符碎片兜底：流结束时仍没凑成完整占位符的尾巴也要吐出去（绝不吞字节）
+	if rst != nil {
+		for _, frame := range rst.drain() {
+			if werr := writeChunk(frame, ""); werr != nil {
+				return werr
+			}
+		}
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {

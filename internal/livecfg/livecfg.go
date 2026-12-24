@@ -26,6 +26,12 @@ type Snapshot struct {
 	// NarrationOff 预告式收尾救援是否被关闭（features.narration_enabled 取反）。
 	// 取反是为了让零值 = 开启：没接 livecfg 的裸用/测试路径不必初始化就保持既有行为。
 	NarrationOff bool
+	// WebSearchOff 托管 web_search（客户端声明的服务端工具：网关探测→检索→注入）是否
+	// 被关闭（features.hosted_web_search_enabled 取反）。零值 = 开启，同上。
+	WebSearchOff bool
+	// ToolOnlyOff 安全续写救援是否被关闭（features.toolonly_enabled 取反）。
+	// 同上取反，保证零值 = 开启。
+	ToolOnlyOff bool
 	// LoginBindOff 加号（OAuth 登录）是否**不**绑定号池出口（features.login_bind_proxy
 	// 取反）。取反是为了让零值 = 绑定：没接 livecfg 的裸用/测试路径不必初始化就保持
 	// 默认行为（登录经号池出口，落盘后钉成该号的固定绑定）。
@@ -58,6 +64,13 @@ type Snapshot struct {
 	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
 	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。
 	BareRealm string
+	// ModelRoutes 模型路由表（config models.routes，对齐上游 #20）：按顺序取第一条
+	// 命中，把客户端发的裸模型名改写到目标域/模型。规则只在客户端没写 cn:/global:
+	// 前缀时生效。nil = 不路由（现状零变化）。切片只读共享。
+	ModelRoutes []ModelRoute
+	// MergeAliasesInUsage 统计层模型别名归并（config models.merge_aliases_in_usage，
+	// 默认 false）：用量报表按 ModelAliases 把客户端名并到真实模型。
+	MergeAliasesInUsage bool
 	// ModelFallback 模型降级路由表（pool.model_fallback）：6004 模型级限流时改用
 	// 的等价模型（裸名 → 裸名）。nil = 不降级。与 aliases 的区别：aliases 是
 	// 「客户端名→真实名」的静态映射，本表是「限流时的临时改道」，且不写持久状态。
@@ -77,6 +90,39 @@ type Snapshot struct {
 	// IPBlacklist 入站 IP 黑名单（config security.ip_blacklist，issue #244）。
 	// 已归一化为前缀列表；零值 = 不拦。
 	IPBlacklist IPBlacklist
+	// SessionTuning 会话粘性按模型自动调参（config session_sticky 节）的热配置。
+	// 由 cachestat.Tuner 读取；修改后保存即生效。
+	SessionTuning SessionTuning
+}
+
+// SessionTuning 会话粘性 TTL 的运行期设置。
+type SessionTuning struct {
+	// SmartTTL 智能设定会话粘性（自动应用缓存时间统计的建议值），默认 true。
+	SmartTTL bool
+	// GlobalTTL 全局兜底 TTL（session_sticky.ttl，默认 30m）：数据不足/无模型值时使用。
+	GlobalTTL time.Duration
+	// ModelTTL 手动按模型覆盖（已归一化键 "cn:x"/"global:x"）。
+	ModelTTL map[string]time.Duration
+	// AutoInterval 自动调整的最小间隔（默认 6h）。
+	AutoInterval time.Duration
+	// EvalInterval 后台评估/落盘节拍（默认 5m）。
+	EvalInterval time.Duration
+	// SampleWindow 统计样本窗口（默认 72h）。
+	SampleWindow time.Duration
+	// MinSamples 建议值生效所需的最少有效样本数（默认 20）。
+	MinSamples int
+	// ChangeThresholdPercent 触发改动的相对阈值（默认 20%）。
+	ChangeThresholdPercent int
+}
+
+// ModelRoute 一条模型路由：客户端发的裸模型名匹配 Match（只认 * / ? 通配，大小写
+// 不敏感）时改用 Target。Target 可带 cn: / global: 前缀锁定域，不带则只换名。
+// OverrideCatalog 为 true 时，即使目标域目录里已有同名裸模型也强制改写（把裸名
+// 钉到指定渠道）；false 时只在目录里没有这个名字时才生效（兜底规则不劫持既有模型）。
+type ModelRoute struct {
+	Match           string `json:"match"`
+	Target          string `json:"target"`
+	OverrideCatalog bool   `json:"override_catalog,omitempty"`
 }
 
 // IPBlacklist 归一化后的入站 IP 黑名单。

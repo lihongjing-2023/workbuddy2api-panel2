@@ -24,6 +24,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "autobot-report.md")
 REPORT_DIR = "/tmp/autobot-reports"
 UP_DIR = "/tmp/up"
+# 分片预算里给每个仓库留的最小时间：比单仓常耗时（约 8 分钟）略宽，低了就不开新仓
+MIN_REPO_SECONDS = 600
 # 只在自产提交上用 -c 传身份；写 git config 会污染本机手写提交（真出过事故）
 BOT = ("-c", "user.name=github-actions[bot]",
        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com")
@@ -186,6 +188,39 @@ def policy_hit(files, text, pol):
     return ""
 
 
+# 上游 WorkBuddy 实测已下架、本仓整条删掉的任务码（96a33f134，2026-10-30：官方
+# /v2/activity/growth/tasks 在 29 个账号 × 两份口径共 1018 行实测，这四个码不在任何
+# 账号的列表里）。旧参考仓还留着（jiangwanying/wb2api-panel-plus 停在 10-28），
+# AutoBot 把它当「本仓缺」抄了回来（PR #357）。
+WITHDRAWN_TASK_CODES = ("black_cat", "Model_chat_GLM5.2", "create_canvas", "Buddy_App_QQ")
+
+
+def withdrawn_hit(diff):
+    """diff 新增行里出现已下架任务码 → 返回命中码，否则 ""。
+
+    只扫 `+` 行（不含 `+++` 文件头）：上下文行本来就带这些字
+    （autotask.go 注释里写着「同时覆盖 Buddy_App 与 Buddy_App_QQ」），扫全文会误杀。
+    """
+    added = [l for l in (diff or "").splitlines()
+             if l.startswith("+") and not l.startswith("+++")]
+    blob = "\n".join(added)
+    for code in WITHDRAWN_TASK_CODES:
+        if code in blob:
+            return code
+    return ""
+
+
+def withdrawn_brief():
+    """本仓「实测下架」历史喂给分析 agent：参考仓的旧代码不等于 WorkBuddy 官方还提供。"""
+    log = run("git", "log", "--oneline", "-80", "--grep=下架", "--no-merges", check=False)[1]
+    if not log.strip():
+        return ""
+    return ("\n## 本仓已实测下架、整条删掉的功能（不许从旧参考仓抄回来）\n"
+            "下列提交都是本仓对 WorkBuddy 官方实测后删掉的死能力（含任务码）。"
+            "参考仓可能停在官方下架之前（过期 fork）：它代码里还有，不代表官方还提供。"
+            "命中这里的对照项值得度一律 0，不得写进「适配」。\n" + log + "\n")
+
+
 def ban_brief(pol):
     """把 policy 的两张表变成提示词里的几句话。
 
@@ -200,6 +235,8 @@ def ban_brief(pol):
     if rules:
         out.append("本仓明确不做的能力（值得度一律 0，也不要写进「适配」）：\n"
                    + "\n".join(f"- {r.get('name')}：{r.get('why', '')}" for r in rules))
+    out.append("上游实测已下架的任务码不要写进代码（" + "、".join(WITHDRAWN_TASK_CODES)
+               + "）：本仓删过（96a33f134），落地前会扫 diff 新增行驳回；报告里命中一律值得度 0。")
     return "\n".join(out) + "\n" if out else ""
 
 
@@ -211,7 +248,7 @@ def own_brief():
     return run("git", "ls-files", "*.go", check=False)[1].splitlines()[:250]
 
 
-def analyze(src, lines, pol, hist):
+def analyze(src, lines, pol, hist, left=None):
     """clone → agent 读代码 → 差异报告。返回报告路径（失败为 ""）。"""
     up = up_clone(src)
     if not up:
@@ -230,6 +267,7 @@ def analyze(src, lines, pol, hist):
             f.write("\n## README 摘要\n" + readme + "\n")
         f.write(upstream_activity(src))
         f.write("\n## 本仓 Go 文件清单（写「差异」时对照）\n" + "\n".join(own_brief()) + "\n")
+        f.write(withdrawn_brief())
         f.write(hist_brief(hist))
     ban = ban_brief(pol)
     task = (
@@ -241,6 +279,9 @@ def analyze(src, lines, pol, hist):
         "CLOSED / MERGED 是他们已经处理掉的，先判断本仓缺不缺，"
         "值得借的用 `gh pr diff <号> --repo` 看具体改法（只读，最多看 2 个）。\n"
         "上游自己说「环境问题 / 不打算修 / 用户误用」的，不算缺口，值得度 0。\n"
+        "参考仓可能是过期 fork：先读材料里「本仓已实测下架的功能」，命中的对照项值得度 0、"
+        "不得写进「适配」；涉及官方活动 / 任务码 / 接口的，没有本仓实测依据只能写「未核实」，"
+        "不许拿参考仓代码当官方仍有效的证据。\n"
         "20 分钟内写出报告，只读，不要修改本仓任何文件。\n"
         f"报告写进 {rp}，结构固定，不要写散文：\n"
         "第 1 行：值得度: 0-3（本轮最高分；0=无可借鉴，3=本仓明确缺这个能力）\n"
@@ -257,7 +298,10 @@ def analyze(src, lines, pol, hist):
         "重复得先说清和哪一号 PR 不同，说不清就给 0。\n"
         + ban
     )
-    code, out = agent(task, int(os.environ.get("AGENT_ANALYZE_TIMEOUT") or 1800), rp)
+    timeout = int(os.environ.get("AGENT_ANALYZE_TIMEOUT") or 1800)
+    if left is not None:
+        timeout = min(timeout, int(left) - 120)   # 留住最后 2 分钟写报告、退出
+    code, out = agent(task, timeout, rp)
     if not os.path.isfile(rp):
         say(lines, f"{src}: agent 未产出报告（退出码 {code}）｜{out}")
         return ""
@@ -384,9 +428,14 @@ def implement(src, idea, lines, pol):
 
 
 def apply_patch(patch):
-    """模型手写的 unified diff 行号常常不准：--recount 重算 hunk 头，-C1 放宽上下文。
+    """模型手写的 unified diff 行号常常不准：先原样打，再 -C1 放宽上下文，最后才 --recount 重算。
 
-    shortcut: 不做 fuzzy 合并，三次都失败就算这条候选没成（人看的报告还在）。
+    shortcut: 不做 fuzzy 合并，全部失败就算这条候选没成（人看的报告还在）。
+
+    --recount 必须排最后：它按 hunk 体重新数行，而紧跟在 hunk 后的 `--- a/另一个文件`
+    以 `-` 开头，会被当成删除行吃掉，多文件补丁哪怕本身完全正确也会失败
+    （实测 48207554560 的 1/22 片：patch 一行不改直接打能过，加了 --recount 就报
+    entry.go:581 打不上，一次候选白写 30 分钟）。
     """
     # 模型常把 diff 包在 ```diff 里或前面带说明，剥掉再喂 git apply
     raw = open(patch, encoding="utf-8").read()
@@ -394,7 +443,7 @@ def apply_patch(patch):
     start = next((i for i, l in enumerate(lines) if l.startswith(("--- ", "diff --git"))), 0)
     open(patch, "w", encoding="utf-8").write("\n".join(lines[start:]) + "\n")
     err = ""
-    for extra in (["--recount", "-C1"], ["--recount", "-C1", "--3way"], ["--recount", "-C0"]):
+    for extra in ([], ["-C1"], ["--recount", "-C1"], ["--recount", "-C0"]):
         r = subprocess.run(["git", "apply", *extra, patch], cwd=ROOT,
                            capture_output=True, text=True)
         if r.returncode == 0:
@@ -440,10 +489,13 @@ def finish(src, pol):
     # 先 add 再按 --cached 取 diff：新增文件不在 git diff HEAD 里，而 PR #141 那种
     # 「整包加一张密钥表」正是新增文件，只看工作区 diff 会漏掉一半改动。
     run("git", "add", "-A", check=False)
-    hit = policy_hit([l[3:] for l in status.splitlines()],
-                     run("git", "diff", "--cached", check=False)[1], pol)
+    diff_text = run("git", "diff", "--cached", check=False)[1]
+    hit = policy_hit([l[3:] for l in status.splitlines()], diff_text, pol)
     if hit:
         return False, f"闸门拦下 —— {hit}"
+    dead = withdrawn_hit(diff_text)
+    if dead:
+        return False, f"闸门拦下 —— 上游实测已下架的任务码 {dead}（96a33f134 删过，别抄回）"
     for cmd in (["go", "build", "./..."], ["go", "vet", "./..."], ["go", "test", "./..."]):
         code, out = run(*cmd, check=False)
         if code != 0:
@@ -657,12 +709,22 @@ def shard(seq, spec):
     return [x for k, x in enumerate(seq) if k % n == i]
 
 
+def land_max_of(args, up):
+    """--land-max 覆盖 AutoBot.yml。
+
+    片内落地时名额是按片算的：22 片全用 yml 的 land_max 就是 22 倍 PR，同一件事被几个
+    仓各提一份，第一份合了其余全冲突。
+    """
+    return args.land_max or int(up.get("land_max") or 2)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=["analyze", "implement", "all"], default="all")
     ap.add_argument("--shard", default="", help="i/n，只处理该片（matrix 并行用）")
     ap.add_argument("--repo", help="只处理这一个仓库")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--land-max", type=int, default=0, help="本轮最多落地几条，0 = 用 AutoBot.yml")
     args = ap.parse_args()
 
     cfg = yaml.safe_load(open(os.path.join(ROOT, "AutoBot.yml"), encoding="utf-8"))
@@ -677,9 +739,18 @@ def main():
     if args.phase in ("analyze", "all"):
         todo = shard(repos, args.shard)
         say(lines, f"分析 {len(todo)} 个仓库（共 {len(repos)}，分片 {args.shard or '全部'}）")
+        # 分片预算（SHARD_BUDGET_SECONDS）：job 的 timeout-minutes 到点是 SIGKILL，
+        # 那一片连已经写好的报告都交不出去（实测 15/22 在 120 分钟被杀，整轮作废）。
+        # 剩余时间不够一个仓库跑完就主动停手，本片已有的报告照常上传。
+        budget = int(os.environ.get("SHARD_BUDGET_SECONDS") or 0)
+        end = time.time() + budget if budget else 0.0
         made = 0
-        for src in todo:
-            made += 1 if analyze(src, lines, pol, hist) else 0
+        for k, src in enumerate(todo):
+            left = end - time.time() if end else None
+            if left is not None and left < MIN_REPO_SECONDS:
+                say(lines, f"{len(todo) - k} 个仓库跳过：本片时间预算用尽（{budget} 秒）")
+                break
+            made += 1 if analyze(src, lines, pol, hist, left) else 0
         if todo and not made:
             # 一个报告都没产出（典型原因：模型额度 429）必须让 job 红，别假装成功
             say(lines, "本片没有产出任何报告")
@@ -698,7 +769,7 @@ def main():
             say(lines, "没有任何输入报告，落地步骤无事可做")
             write_report(lines)
             return 1
-        land_max = int(up.get("land_max") or 2)
+        land_max = land_max_of(args, up)
         picked, dups, banned = pick_candidates(reports, land_max, pol, branch_exists,
                                               cooling_down(hist, repos))
         # 总决策表：每份报告的去向都留痕，人审时不用回头翻 68 个 job

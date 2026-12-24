@@ -194,3 +194,68 @@ func TestStreamHintRewritesClientUsage(t *testing.T) {
 		t.Fatalf("stream miss=%v want 200", got)
 	}
 }
+
+// TestSynthesizeStreamUsageRewrite 合并接缝：上游伪流式合成出口（SynthesizeStream）
+// 挂上本地 usage 缓存命中重写时，写出命中值按配置改写；不传 option 时原样透出。
+func TestSynthesizeStreamUsageRewrite(t *testing.T) {
+	resp := func() map[string]any {
+		return map[string]any{
+			"id": "r1", "created": 1, "model": "m",
+			"choices": []any{map[string]any{
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":            1000,
+				"prompt_cache_hit_tokens":  200,
+				"prompt_cache_miss_tokens": 800,
+				"prompt_tokens_details":    map[string]any{"cached_tokens": 200},
+			},
+		}
+	}
+	termUsage := func(raw string) map[string]any {
+		t.Helper()
+		if strings.Count(raw, "data: [DONE]") != 1 {
+			t.Fatalf("应恰好一个 [DONE]，实际: %s", raw)
+		}
+		last := ""
+		for _, ln := range strings.Split(raw, "\n") {
+			if strings.HasPrefix(ln, "data: ") && !strings.Contains(ln, "[DONE]") {
+				last = ln
+			}
+		}
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(last, "data: ")), &frame); err != nil {
+			t.Fatal(err)
+		}
+		return frame["usage"].(map[string]any)
+	}
+
+	cfg := CacheHitRewriteConfig{
+		Enabled: true,
+		// Probability=100 必进档、JitterPercent=0 零扰动 → 结果恒定 70%。
+		Buckets: []CacheHitRewriteBucket{{Probability: 100, HitPercent: 70}},
+	}
+	rec := httptest.NewRecorder()
+	if err := SynthesizeStream(rec, resp(), WithUsageCacheHitRewrite(cfg)); err != nil {
+		t.Fatalf("SynthesizeStream: %v", err)
+	}
+	u := termUsage(rec.Body.String())
+	if u["prompt_cache_hit_tokens"] != 700.0 {
+		t.Fatalf("合成流 hit=%v want 700", u["prompt_cache_hit_tokens"])
+	}
+	if got := u["prompt_tokens_details"].(map[string]any)["cached_tokens"]; got != 700.0 {
+		t.Fatalf("合成流 cached_tokens=%v want 700", got)
+	}
+	if got := u["prompt_cache_miss_tokens"]; got != 300.0 {
+		t.Fatalf("合成流 miss=%v want 300", got)
+	}
+
+	rec2 := httptest.NewRecorder()
+	if err := SynthesizeStream(rec2, resp()); err != nil {
+		t.Fatalf("SynthesizeStream default: %v", err)
+	}
+	if got := termUsage(rec2.Body.String())["prompt_cache_hit_tokens"]; got != 200.0 {
+		t.Fatalf("不带重写 option 时 hit 应为原值 200，got=%v", got)
+	}
+}

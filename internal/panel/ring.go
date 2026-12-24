@@ -86,7 +86,8 @@ type Ring struct {
 	cap          int
 	taskArchive  string
 	archiveError string
-	taskDirty    bool // 有未落盘的任务行
+	taskDirty    bool   // 有未落盘的任务行
+	taskSeq      uint64 // 任务行累积序号：落盘成功且序号未变才清 taskDirty（落盘期间新来的行不丢）
 
 	// store 全频道按天落盘（见 logstore.go）。nil = 未启用（纯内存）。
 	store        *LogStore
@@ -233,9 +234,9 @@ func (r *Ring) Flush() {
 	q, store := r.storeQ, r.store
 	r.storeQ = nil
 	path, writeTasks := r.taskArchive, r.taskDirty
+	seq := r.taskSeq
 	var tasks []LogEntry
 	if writeTasks {
-		r.taskDirty = false
 		tasks = make([]LogEntry, 0, r.cap)
 		for _, entry := range r.entries {
 			if entry.Ch == ChTask {
@@ -255,6 +256,9 @@ func (r *Ring) Flush() {
 	r.archiveError = ""
 	if err != nil {
 		r.archiveError = err.Error()
+	} else if r.taskSeq == seq {
+		// 只有落盘期间没有新任务行才清 dirty；否则保住脏位留给下一轮（失败同样保留）。
+		r.taskDirty = false
 	}
 	r.mu.Unlock()
 }
@@ -292,7 +296,10 @@ func (r *Ring) Write(p []byte) (int, error) {
 		channel := classifyLine(text)
 		entry := LogEntry{TS: now, Ch: channel, Text: text}
 		r.appendLocked(entry)
-		r.taskDirty = r.taskDirty || channel == ChTask && r.taskArchive != ""
+		if channel == ChTask && r.taskArchive != "" {
+			r.taskDirty = true
+			r.taskSeq++
+		}
 		if r.store != nil {
 			if len(r.storeQ) < storeQueueMax {
 				r.storeQ = append(r.storeQ, entry)
@@ -317,4 +324,39 @@ func (r *Ring) Snapshot() []LogEntry {
 	out := make([]LogEntry, len(r.entries))
 	copy(out, r.entries)
 	return out
+}
+
+// ScanRange 扫描 [from, to] 内的日志行：落盘存储可用时走存储（跨天/重启后仍完整），
+// 否则回退内存环。返回数据源标识（"logstore"/"ring"）、该数据源最早可用时刻
+// （零值 = 没有任何数据）与交给 fn 的行数。
+//
+// 错误汇总按时间窗口聚合时用：只有落盘存储能覆盖 24h/7d 这种窗口，内存环只是兜底。
+func (r *Ring) ScanRange(from, to time.Time, fn func(LogEntry)) (source string, coveredFrom time.Time, scanned int) {
+	r.mu.Lock()
+	store := r.store
+	r.mu.Unlock()
+	if store != nil {
+		scanned = store.ScanRange(from, to, fn)
+		if d, ok := store.OldestDay(); ok {
+			coveredFrom = d
+		}
+		return "logstore", coveredFrom, scanned
+	}
+	entries := r.Snapshot()
+	for _, e := range entries {
+		if e.TS.IsZero() {
+			continue
+		}
+		if coveredFrom.IsZero() || e.TS.Before(coveredFrom) {
+			coveredFrom = e.TS
+		}
+	}
+	for _, e := range entries {
+		if e.TS.IsZero() || e.TS.Before(from) || e.TS.After(to) {
+			continue
+		}
+		fn(e)
+		scanned++
+	}
+	return "ring", coveredFrom, scanned
 }

@@ -4,10 +4,15 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +23,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
+	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
@@ -101,6 +107,15 @@ type Config struct {
 	// RunStampFile 启动补跑去重记录的落盘路径（见 runstamps.go）。空 = 不持久化，
 	// 每次重启都补一轮（旧行为）。
 	RunStampFile string
+
+	// CreditReminderFile 积分到期提醒的「已发记账」落盘路径（见 credit_expiry 段）。
+	// 空 = 只记进程内，重启后当天会重发一次。
+	CreditReminderFile string
+
+	// Notifier 排程侧通知出口（main 装配期注入 alerting 的 Notify；nil = 只写进程日志）。
+	// 与 GrowthRunner / SweepRunner 同款：Config 给默认值，SetNotifier 供装配期后置注入
+	// （main 里 mon 比 sch 晚创建）。
+	Notifier func(string)
 }
 
 // Scheduler 调度器。
@@ -155,6 +170,16 @@ type Scheduler struct {
 	benefitGuardMu sync.Mutex
 	benefitGuard   map[string]bool
 
+	// creditReminderMu/creditReminder 积分到期提醒的去重记账（key = uid|YYYY-MM-DD）。
+	// 有 CreditReminderFile 时以磁盘为准（见本文件 credit expiry 段的 load/save），这个
+	// map 只在未配置路径时当进程内兜底。
+	creditReminderMu sync.Mutex
+	creditReminder   map[string]creditReminderMark
+
+	// notifyMu 保护 notify：装配期之后才注入，读取时可能并发。
+	notifyMu sync.Mutex
+	notify   func(string)
+
 	// authHealMu/authHealAt 401→refresh 求证的退避记账（uid → 上次求证成功时刻）。
 	// 降级 token（billing 恒 401、chat 仍可用）会让每轮探测都 401，不设退避就是每
 	// 5 分钟轮换一次 RT——换不来可用凭据，只放大上游风控与并发竞态。
@@ -168,6 +193,14 @@ type Scheduler struct {
 	// 供面板「到期提醒」标注数据年龄：卡片展示的是这份快照，必须让年龄可读，
 	// 否则界面 5 秒轮询会让人误以为数据也是 5 秒级新鲜。
 	lastBalanceRefresh atomic.Int64
+	// balanceDueMu/balanceDueAt 后台余额刷新的「分档到期」记账（uid → 本轮被排上的时刻）。
+	// 活跃号每轮都到期，空闲号每 balanceIdleRefreshEvery 轮才到期一次。
+	balanceDueMu sync.Mutex
+	balanceDueAt map[string]time.Time
+	// balanceLimitMu/balanceLimit 各 realm 的余额查询 429 连击与退避。上游已经在
+	// 限流时继续按分钟级刷，只会延长封锁，故整域停刷一段时间（见 nextBalanceLimit）。
+	balanceLimitMu sync.Mutex
+	balanceLimit   map[string]*balanceRealmLimit
 	// webLeg 网页通道每日活跃的当日去重表（仅国际版，见 webactivity.go）。
 	// 放 Scheduler 上而不是包级变量：多实例/测试各自独立，互不污染。
 	webLeg webLegDay
@@ -194,11 +227,13 @@ func New(cfg Config) *Scheduler {
 		cfg.KeepaliveRefreshWindow = 7 * 24 * time.Hour
 	}
 	return &Scheduler{
-		cfg:           cfg,
-		adoptTried:    make(map[string]string),
-		rearmSchedule: make(chan struct{}, 1),
-		rearmBalance:  make(chan struct{}, 1),
-		rearmSweep:    make(chan struct{}, 1),
+		cfg:            cfg,
+		adoptTried:     make(map[string]string),
+		rearmSchedule:  make(chan struct{}, 1),
+		rearmBalance:   make(chan struct{}, 1),
+		rearmSweep:     make(chan struct{}, 1),
+		creditReminder: map[string]creditReminderMark{},
+		notify:         cfg.Notifier,
 	}
 }
 
@@ -263,6 +298,21 @@ func (s *Scheduler) SetKeepaliveRefreshWindow(d time.Duration) {
 	s.schedMu.Lock()
 	s.cfg.KeepaliveRefreshWindow = d
 	s.schedMu.Unlock()
+}
+
+// SetNotifier 后置注入排程侧通知出口（main 里 alerting Monitor 比 Scheduler 晚创建）。
+// nil（或未注入）= 只写进程日志。
+func (s *Scheduler) SetNotifier(fn func(string)) {
+	s.notifyMu.Lock()
+	s.notify = fn
+	s.notifyMu.Unlock()
+}
+
+// notifier 当前通知出口；未注入返回 nil。
+func (s *Scheduler) notifier() func(string) {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	return s.notify
 }
 
 // Reconfigure 热更新排程参数（面板保存配置后调用）：改时点/开关并通知运行中的循环重算。
@@ -885,9 +935,10 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, selective, force b
 			// SessionDeadFails>0 例外：那说明 chat 侧已经真打过 401 且 refresh 求证死亡，
 			// 此时 JWT 的 exp 是假的（#296 实测被提前 15 天拉黑），再说「仍有效」是撒谎。
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && upstream.SessionDeadButUsable(a) && st.SessionDeadFails == 0 {
-				s.cfg.Pool.MarkRenewDead(st.UID)
+				kind := upstream.RefreshDeadKind(ue)
+				s.cfg.Pool.MarkRenewDead(st.UID, kind)
 				log.Printf("INFO: keepalive %s: refresh token 已失效（%s）但 access token 仍有效，本轮跳过（对话仍可用）",
-					logfmt.Label(st.UID, st.Nickname), upstream.RefreshDeadKind(ue))
+					logfmt.Label(st.UID, st.Nickname), kind)
 				continue
 			}
 			log.Printf("WARN: keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
@@ -918,14 +969,135 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 	return out
 }
 
+// 余额刷新的活跃/空闲分档与渠道级 429 退避（对齐上游 modelmux
+// packages/core/gateway/src/pool/pool-usage.ts 的 refreshIntervalOf / nextRateLimitState）。
+//
+// 为什么需要：此前每一轮（默认 5 分钟）都把全池启用号查一遍，不管它是刚服务过
+// 流量还是闲了一整天。额度查询本身也是一次上游登录态请求：闲置号按活跃节奏查
+// 只会白烧请求、并抬高被按查询频率限流的概率；真撞上 429 之后继续按原节奏刷，
+// 还会把限流窗口越拖越长。
+//
+// 两条判据，都不新增对外配置：
+//   - 分档：最近 balanceActiveWindow 内服务过流量（或当前在途）算活跃，每轮都刷；
+//     其余算空闲，每 balanceIdleRefreshEvery 轮刷一次（首见的号立即刷）。
+//   - 429 退避：同一 realm 连续 balanceRateLimitStreak 轮全部 429 → 整域停刷
+//     balanceRateLimitBackoff，退避期内一次查询都不发；任意一次成功即清零。
+const (
+	// balanceIdleRefreshEvery 空闲号每几轮查一次余额（以 balanceInterval 为单位）。
+	balanceIdleRefreshEvery = 3
+	// balanceActiveWindow 判活跃的窗口：最近一次成功出站在这个窗口内即视为活跃。
+	balanceActiveWindow = 30 * time.Minute
+	// balanceRateLimitStreak 同一 realm 连续几轮余额查询全 429 后整域停刷。
+	balanceRateLimitStreak = 2
+	// balanceRateLimitBackoff 整域停刷时长。
+	balanceRateLimitBackoff = 10 * time.Minute
+)
+
+// balanceRealmLimit 一个 realm 的余额查询 429 连击与退避截止（仅进程内，重启清零）。
+type balanceRealmLimit struct {
+	streak int
+	until  time.Time
+}
+
+// balanceTickInterval 后台刷新的基准间隔。循环没起（测试 / 手动入口）时按配置缺省
+// 5 分钟算，分档尺度不会因为 balanceInterval=0 退化成「永远到期」。
+func (s *Scheduler) balanceTickInterval() time.Duration {
+	if d := time.Duration(s.balanceInterval.Load()); d > 0 {
+		return d
+	}
+	return 5 * time.Minute
+}
+
+// balanceAccountActive 报告账号最近是否还在服务流量（决定分档）。
+func balanceAccountActive(st pool.Status, now time.Time) bool {
+	if st.InFlight > 0 {
+		return true
+	}
+	return !st.LastSuccessTime.IsZero() && now.Sub(st.LastSuccessTime) < balanceActiveWindow
+}
+
+// balanceDue 报告该账号本轮是否到期；到期即记账，同一轮里并发 goroutine 不会重复查。
+func (s *Scheduler) balanceDue(uid string, active bool, now time.Time, interval time.Duration) bool {
+	every := interval
+	if !active {
+		every *= balanceIdleRefreshEvery
+	}
+	s.balanceDueMu.Lock()
+	defer s.balanceDueMu.Unlock()
+	if t, ok := s.balanceDueAt[uid]; ok && now.Sub(t) < every {
+		return false
+	}
+	if s.balanceDueAt == nil {
+		s.balanceDueAt = make(map[string]time.Time)
+	}
+	s.balanceDueAt[uid] = now
+	return true
+}
+
+// balanceLimitUntil realm 的 429 退避截止（零值 = 未退避）。
+func (s *Scheduler) balanceLimitUntil(realm string, now time.Time) time.Time {
+	s.balanceLimitMu.Lock()
+	defer s.balanceLimitMu.Unlock()
+	st := s.balanceLimit[realm]
+	if st == nil || !st.until.After(now) {
+		return time.Time{}
+	}
+	return st.until
+}
+
+// noteBalanceQueryResult 记一轮某个 realm 的查询结果（每轮只记一次，不是每号一次）：
+// 429 累加连击、到阈值设置退避；任意成功清零。返回新设置的退避截止（未触发为零值）。
+func (s *Scheduler) noteBalanceQueryResult(realm string, rateLimited bool, now time.Time) time.Time {
+	s.balanceLimitMu.Lock()
+	defer s.balanceLimitMu.Unlock()
+	if s.balanceLimit == nil {
+		s.balanceLimit = make(map[string]*balanceRealmLimit)
+	}
+	st := s.balanceLimit[realm]
+	if st == nil {
+		st = &balanceRealmLimit{}
+		s.balanceLimit[realm] = st
+	}
+	if !rateLimited {
+		st.streak, st.until = 0, time.Time{}
+		return time.Time{}
+	}
+	st.streak++
+	if st.streak < balanceRateLimitStreak {
+		return time.Time{}
+	}
+	if !st.until.After(now) {
+		st.until = now.Add(balanceRateLimitBackoff)
+	}
+	return st.until
+}
+
+// balanceRateLimited 报告余额查询失败是否属于上游限流（HTTP 429 或业务码限流）。
+func balanceRateLimited(err error) bool {
+	var ue *upstream.Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	return ue.Status == http.StatusTooManyRequests || ue.Kind == upstream.ErrSoftRate
+}
+
 // RunBalanceRefreshNow 并发查询余额并更新池内 credits。
 // 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
 // （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
 // no-op，所以本开关**不会**导致禁用号被自动解冻——它只让已有账号的积分保持新鲜。
 // 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
-// 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() {
+// 供两类入口复用：面板手动全量刷新（本方法，不看分档/退避）与后台周期任务
+// （runBalanceRefreshDue）。
+func (s *Scheduler) RunBalanceRefreshNow() { s.runBalanceRefresh(false) }
+
+// runBalanceRefreshDue 后台周期入口：只刷本轮到期的号（活跃/空闲分档），
+// 并整域跳过 429 退避中的 realm。
+func (s *Scheduler) runBalanceRefreshDue() { s.runBalanceRefresh(true) }
+
+func (s *Scheduler) runBalanceRefresh(dueOnly bool) {
+	now := time.Now()
+	interval := s.balanceTickInterval()
 	var wg sync.WaitGroup
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
@@ -935,6 +1107,26 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 	// i 个号」钉在同一相对位置。手动全量刷新也走这里，延迟上界 frac×interval
 	//（默认配置下 ≤ 分钟级）；未启用抖动时行为与旧版逐字一致。
 	stagger := spreadIntervalStagger(time.Duration(s.balanceInterval.Load()), s.periodicJitterFor(false))
+	// 每个 realm 本轮的结果（成功 / 429），轮末统一更新连击：按**轮**计而不是按号计，
+	// 否则一个 realm 里 2 个号同时 429 就算「连续两轮被限流」，退避来得太早。
+	type realmOutcome struct{ ok, limited bool }
+	var outMu sync.Mutex
+	outcomes := map[string]*realmOutcome{}
+	noteRealm := func(realm string, err error) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		o := outcomes[realm]
+		if o == nil {
+			o = &realmOutcome{}
+			outcomes[realm] = o
+		}
+		switch {
+		case err == nil:
+			o.ok = true
+		case balanceRateLimited(err):
+			o.limited = true
+		}
+	}
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -943,13 +1135,23 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		if a == nil {
 			continue
 		}
+		realm := a.Realm()
+		if dueOnly {
+			if until := s.balanceLimitUntil(realm, now); !until.IsZero() {
+				continue // 该域还在 429 退避里：连查都不查
+			}
+			if !s.balanceDue(st.UID, balanceAccountActive(st, now), now, interval) {
+				continue
+			}
+		}
 		wg.Add(1)
-		go func(a *auth.Auth, uid string, wait time.Duration) {
+		go func(a *auth.Auth, uid, realm string, wait time.Duration) {
 			defer wg.Done()
 			if wait > 0 && !sleepCtx(context.Background(), wait) {
 				return
 			}
 			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+			noteRealm(realm, err)
 			if err != nil {
 				log.Printf("WARN: balance %s: %v", logfmt.Label(uid, a.Nickname), err)
 				s.noteBalanceAuthFailure(a, uid, err)
@@ -972,10 +1174,25 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 					log.Printf("balance-sample %s: credits=%d", uid, remain)
 				}
 			}
-		}(a, st.UID, spreadStaggerDelay(stagger, st.UID))
+		}(a, st.UID, realm, spreadStaggerDelay(stagger, st.UID))
 	}
 	wg.Wait()
+	// 轮末统一记连击：本轮有任一成功即清零；整轮全 429 才 +1（见 noteRealm 注释）。
+	for realm, o := range outcomes {
+		switch {
+		case o.ok:
+			s.noteBalanceQueryResult(realm, false, time.Now())
+		case o.limited:
+			if until := s.noteBalanceQueryResult(realm, true, time.Now()); !until.IsZero() {
+				log.Printf("WARN: balance 域 %s 连续 %d 轮 429 → 停刷余额 %s（上游已在限流，继续按分钟级刷只会延长封锁）",
+					realm, balanceRateLimitStreak, balanceRateLimitBackoff)
+			}
+		}
+	}
 	s.lastBalanceRefresh.Store(time.Now().UnixNano())
+	// 余额快照刚写完，顺手看一眼到期批次（见本文件 credit expiry 段）。必须放在
+	// wg.Wait() 之后：buckets 是各 goroutine 并发写进去的，提前看会漏掉本轮刚更新的账号。
+	s.checkCreditExpiryReminders(cst.Now())
 }
 
 // SetJitter 热改周期抖动比例（千分比；<=0 关闭）。balance 与 sweep 各自独立。
@@ -1053,7 +1270,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 			case <-s.rearmBalance:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunBalanceRefreshNow()
+				s.runBalanceRefreshDue()
 			}
 		}
 	}()
@@ -1080,4 +1297,182 @@ func (s *Scheduler) BalanceRefreshedAt() time.Time {
 		return time.Unix(0, v)
 	}
 	return time.Time{}
+}
+
+// ── 积分到期主动提醒 ──────────────────────────────────────────────────────
+//
+// 余额快照里早就有「哪天到期多少分」（pool.Status.CreditsExpiryBuckets），但此前只有
+// 面板展示与「优先烧快到期」路由，没有任何推送出口——积分到期当天静默作废。
+//
+// 口径对齐上游 credit-expiry.js：提前 3 天进窗口，同一批次最多提醒 3 次（D-3/D-2/D-1），
+// 同一天不重复发，已过期/已消失的批次记账自动清掉。
+//
+// 为什么不加配置键：新增对外配置项必须同时出现在 config.example.json（TestConfigExampleIsValid
+// 守着），而那是本仓禁改文件。默认值就在这里，要可调时再由人补 schedule.* 键与示例。
+
+const (
+	// creditExpiryAdvanceDays 进入提醒窗口的提前天数（上游默认 3）。
+	creditExpiryAdvanceDays = 3
+	// creditExpiryMaxReminders 同一到期批次最多提醒几次（上游默认 3：D-3 / D-2 / D-1）。
+	creditExpiryMaxReminders = 3
+	// creditExpiryNotifyHour 最早几点开始推（CST）。余额刷新是分钟级循环，不加这道闸
+	// 会把提醒推到凌晨；上游默认 09:00，这里同口径。
+	creditExpiryNotifyHour = 9
+	// creditExpiryMaxLines 一条通知最多列几个批次：账号多时防 webhook / 日志被撑爆。
+	creditExpiryMaxLines = 20
+)
+
+// creditReminderMark 一个到期批次（uid|日期）的已发记账。
+type creditReminderMark struct {
+	Count   int    `json:"count"`
+	LastDay string `json:"last_day"`
+}
+
+// creditExpiryItem 本轮要提醒的一行。
+type creditExpiryItem struct {
+	key      string
+	who      string
+	date     string
+	daysLeft int
+	remain   int64
+}
+
+// checkCreditExpiryReminders 扫一遍池内到期批次，按去重规则发一条汇总通知。
+// 返回本次记账（= 已提醒）的批次数。由 runBalanceRefresh 在 wg.Wait() 之后调用
+// （手动刷新与后台周期两条路径共用同一个入口）。
+//
+// 整段持 creditReminderMu：面板「刷新余额」与后台 ticker 可能同时进来，两边各自读到
+// 「本批还没发过」就会各推一条。持锁期间会做一次 webhook POST（5s 超时），可接受——
+// 另一个调用方原本也要等这一轮余额刷完。
+func (s *Scheduler) checkCreditExpiryReminders(now time.Time) int {
+	if s.cfg.Pool == nil {
+		return 0
+	}
+	now = now.In(cst.Loc)
+	if now.Hour() < creditExpiryNotifyHour {
+		return 0
+	}
+	today := cst.Day(now)
+
+	s.creditReminderMu.Lock()
+	defer s.creditReminderMu.Unlock()
+
+	marks := s.loadCreditRemindersLocked()
+	var items []creditExpiryItem
+	for _, st := range s.cfg.Pool.List() {
+		// 禁用号不提醒：上游对 enabled=false 的任务同样跳过；这些号不接单，余额冻结
+		// 在池里，等 revive 后下一轮会照常提醒。
+		if st.Disabled {
+			continue
+		}
+		for _, b := range st.CreditsExpiryBuckets {
+			if b.Remain <= 0 || b.Date == "" || b.Date < today {
+				continue
+			}
+			daysLeft := dayDiff(today, b.Date)
+			if daysLeft > creditExpiryAdvanceDays {
+				continue
+			}
+			key := st.UID + "|" + b.Date
+			m := marks[key]
+			// 次数用尽 / 同一天已发：都不再发。
+			if m.Count >= creditExpiryMaxReminders || m.LastDay == today {
+				continue
+			}
+			items = append(items, creditExpiryItem{
+				key: key, who: logfmt.Label(st.UID, st.Nickname),
+				date: b.Date, daysLeft: daysLeft, remain: b.Remain,
+			})
+		}
+	}
+	if len(items) == 0 {
+		return 0
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].date != items[j].date {
+			return items[i].date < items[j].date
+		}
+		return items[i].who < items[j].who
+	})
+
+	msg := creditExpiryMessage(items)
+	log.Printf("credit-expiry: %s", msg) // 未配 webhook 时这条就是唯一出口
+	if fn := s.notifier(); fn != nil {
+		fn(msg)
+	}
+	for _, it := range items {
+		marks[it.key] = creditReminderMark{Count: marks[it.key].Count + 1, LastDay: today}
+	}
+	s.saveCreditRemindersLocked(marks, today)
+	return len(items)
+}
+
+// creditExpiryMessage 组装一条人话通知。多行纯文本：webhook 接收方（企业微信/钉钉/
+// Slack 的 text 字段）都不需要额外解析。
+func creditExpiryMessage(items []creditExpiryItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "积分到期提醒：%d 个批次将在 %d 天内过期", len(items), creditExpiryAdvanceDays)
+	shown := items
+	if len(shown) > creditExpiryMaxLines {
+		shown = shown[:creditExpiryMaxLines]
+	}
+	for _, it := range shown {
+		left := "今天到期"
+		if it.daysLeft > 0 {
+			left = fmt.Sprintf("还剩 %d 天", it.daysLeft)
+		}
+		fmt.Fprintf(&b, "\n- %s：%d 积分，%s到期（%s）", it.who, it.remain, left, it.date)
+	}
+	if n := len(items) - len(shown); n > 0 {
+		fmt.Fprintf(&b, "\n- …… 另有 %d 个批次未列出（详见面板「积分到期提醒」）", n)
+	}
+	return b.String()
+}
+
+// dayDiff to-from 的自然日差（两个日期都按 CST 零点解析）。解析失败返回一个远大于
+// 窗口的数——脏日期按「还早」处理，宁可漏提醒也不误报。
+func dayDiff(from, to string) int {
+	a, err1 := time.ParseInLocation("2006-01-02", from, cst.Loc)
+	b, err2 := time.ParseInLocation("2006-01-02", to, cst.Loc)
+	if err1 != nil || err2 != nil {
+		return 1 << 30
+	}
+	return int(math.Round(b.Sub(a).Hours() / 24))
+}
+
+// loadCreditRemindersLocked 读记账（调用方持 creditReminderMu）。
+// 配置了文件时以磁盘为准；读不到/解析失败当空表——最多多提醒一次，不能因此不提醒。
+func (s *Scheduler) loadCreditRemindersLocked() map[string]creditReminderMark {
+	if s.cfg.CreditReminderFile == "" {
+		if s.creditReminder == nil {
+			s.creditReminder = map[string]creditReminderMark{}
+		}
+		return s.creditReminder
+	}
+	out := map[string]creditReminderMark{}
+	if raw, err := safefile.Read(s.cfg.CreditReminderFile, nil); err == nil && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return out
+}
+
+// saveCreditRemindersLocked 先清掉已过期批次的记账（到期日 < 今天）再落盘。
+// 不清的话，下一期同一天数的批次会被旧计数卡住（上游同一处清理逻辑）。
+func (s *Scheduler) saveCreditRemindersLocked(marks map[string]creditReminderMark, today string) {
+	for k := range marks {
+		if i := strings.LastIndexByte(k, '|'); i >= 0 && k[i+1:] < today {
+			delete(marks, k)
+		}
+	}
+	if s.cfg.CreditReminderFile == "" {
+		s.creditReminder = marks
+		return
+	}
+	raw, err := json.Marshal(marks)
+	if err == nil {
+		err = safefile.Write(s.cfg.CreditReminderFile, raw, 0o600)
+	}
+	if err != nil {
+		log.Printf("scheduler: 积分提醒记账落盘失败（重启后当天会重发一次）: %v", err)
+	}
 }

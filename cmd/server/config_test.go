@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -997,6 +999,30 @@ func TestReserveCreditsDefaultAndOff(t *testing.T) {
 	}
 }
 
+// TestReserveCreditsByUIDNormalized 账号级覆盖的归一化：0 保留、正值保留、
+// 负值与空键剔除（不钳 0）。
+func TestReserveCreditsByUIDNormalized(t *testing.T) {
+	fp := filepath.Join(t.TempDir(), "reserve_by_uid.json")
+	body := `{"pool":{"reserve_credits_by_uid":{"u1":0,"u2":25,"neg":-3," ":7}}}`
+	if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := c.Pool.ReserveCreditsByUID
+	if len(got) != 2 || got["u1"] != 0 || got["u2"] != 25 {
+		t.Fatalf("want {u1:0,u2:25}, got %v", got)
+	}
+	if _, ok := got["neg"]; ok {
+		t.Fatal("负值应剔除（不能钳 0）")
+	}
+	if _, ok := got[" "]; ok {
+		t.Fatal("空键应剔除")
+	}
+}
+
 // TestServerReadTimeout 入站读取上限（issue #100）：空值回落默认 300s；
 // "0" = 显式不限制（0 是合法值不回落）；负值 fail fast（静默钳 0 会把保护悄悄关掉）。
 func TestServerReadTimeout(t *testing.T) {
@@ -1340,5 +1366,131 @@ func TestSessionStickyFanout(t *testing.T) {
 	}
 	if c.SessionSticky.Fanout.Threshold != 0 || c.SessionSticky.Fanout.MaxAccounts != 0 {
 		t.Fatalf("负值应归一成 0（用默认）: %+v", c.SessionSticky.Fanout)
+	}
+}
+
+// TestFillMissingConfigKeys 只补缺的键：已有值/未知键不动，补完能当配置解析，再调一次是空操作。
+//
+// 来由（issue #341）：用户升级后翻 config.json 看不出新增了哪些开关（例
+// pool.quota_scan_enabled）。运行时本来就按默认值生效，缺的只是文件里的可见性。
+func TestFillMissingConfigKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	// 故意缺 pool.quota_scan_enabled 等一批新键，并留一个手写未知键与一个大整数。
+	old := `{
+  "listen": "127.0.0.1:9999",
+  "api_key": "sk-keep-me",
+  "pool": {
+    "max_in_flight": 7
+  },
+  "my_custom_key": "keep me"
+}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	added, err := FillMissingConfigKeys(path)
+	if err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	joined := strings.Join(added, ",")
+	for _, want := range []string{"pool.quota_scan_enabled", "upstream", "models"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("补写列表应含 %s，实际 %v", want, added)
+		}
+	}
+	if strings.Contains(joined, "api_key") {
+		t.Errorf("api_key 不该被补（空串只会让人以为配过）：%v", added)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("补写后不是合法 JSON: %v\n%s", err, raw)
+	}
+	if m["my_custom_key"] != "keep me" {
+		t.Errorf("用户手写的未知键被动了: %v", m["my_custom_key"])
+	}
+	up, _ := m["upstream"].(map[string]any)
+	if up["timeout_seconds"] == nil {
+		t.Errorf("整块补进去的 upstream 应含 timeout_seconds: %v", up)
+	}
+	pool, _ := m["pool"].(map[string]any)
+	// UseNumber 保住原字面量；同时确认原有值没被默认值覆盖。
+	if fmt.Sprint(pool["max_in_flight"]) != "7" {
+		t.Errorf("已有值被改写: %v", pool["max_in_flight"])
+	}
+	// 补进去的键必须能当配置解析（拼上默认值的键也不能是坏的）。
+	c, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("补写后的配置解析失败: %v", err)
+	}
+	if c.Pool.QuotaScanEnabled {
+		t.Error("补进去的 pool.quota_scan_enabled 应为默认 false（真计费必须显式开）")
+	}
+	// 再调一次：什么都不缺，不重写文件（也不必报错）。
+	before := string(raw)
+	again, err := FillMissingConfigKeys(path)
+	if err != nil {
+		t.Fatalf("second fill: %v", err)
+	}
+	after, _ := os.ReadFile(path)
+	if len(again) != 0 || string(after) != before {
+		t.Errorf("第二次调用应无动作，实际补了 %v", again)
+	}
+}
+
+// models.routes 校验：写错的值静默跳过等于「配了不生效」，所以保存时就点名第几项。
+func TestNormalizeModelRoutes(t *testing.T) {
+	cases := []struct {
+		name   string
+		routes []livecfg.ModelRoute
+		want   string // 错误子串；空 = 应通过
+	}{
+		{"ok", []livecfg.ModelRoute{{Match: " gpt-5.5 ", Target: " global:gpt-5.5 ", OverrideCatalog: true}}, ""},
+		{"empty-match", []livecfg.ModelRoute{{Match: "  ", Target: "x"}}, "match 和 target 都不能为空"},
+		{"empty-target", []livecfg.ModelRoute{{Match: "a", Target: ""}}, "match 和 target 都不能为空"},
+		{"wildcard-target", []livecfg.ModelRoute{{Match: "a*", Target: "global:*"}}, "不能带通配"},
+		{"match-with-prefix", []livecfg.ModelRoute{{Match: "cn:a", Target: "b"}}, "不能带域前缀"},
+		{"bad-target-prefix", []livecfg.ModelRoute{{Match: "a", Target: "globall:b"}}, "前缀只能是"},
+		{"target-without-name", []livecfg.ModelRoute{{Match: "a", Target: "global:"}}, "缺少模型名"},
+	}
+	for _, tc := range cases {
+		c := &Config{}
+		c.Models.Routes = tc.routes
+		err := c.normalizeModelRoutes()
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: 合法配置被拒: %v", tc.name, err)
+				continue
+			}
+			if got := c.Models.Routes[0]; got.Match != "gpt-5.5" || got.Target != "global:gpt-5.5" {
+				t.Errorf("%s: 两端空白应被裁掉，实际 match=%q target=%q", tc.name, got.Match, got.Target)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err=%v, want 含 %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TestPanelPathNormalize 面板路径：缺省 /panel、尾斜杠归一去重，写错（没 / 开头、
+// 非法字符、撞既有顶层路由）保存时就报错——不能静默回落默认路径。
+func TestPanelPathNormalize(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil || c.Panel.Path != "/panel" {
+		t.Fatalf("缺省 path=%q err=%v want /panel", c.Panel.Path, err)
+	}
+	c, err := ParseConfig([]byte(`{"panel":{"path":"/secret-x/"}}`))
+	if err != nil || c.Panel.Path != "/secret-x" {
+		t.Fatalf("path=%q err=%v want /secret-x", c.Panel.Path, err)
+	}
+	for _, bad := range []string{"/", "secret", "/v1", "/admin", "/a b", "/a:b"} {
+		if _, err := ParseConfig([]byte(`{"panel":{"path":"` + bad + `"}}`)); err == nil {
+			t.Fatalf("panel.path %q 应被拒绝", bad)
+		}
 	}
 }
