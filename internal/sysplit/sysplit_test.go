@@ -62,6 +62,51 @@ func TestSplitExplicitPrefix(t *testing.T) {
 	}
 }
 
+// 显式前缀下 system 恰好等于前缀：不加动态段消息，只补一条固定锚点后发出；再拆幂等。
+func TestSplitExplicitExactPrefixAddsAnchor(t *testing.T) {
+	s := New(Policy{Enabled: true, Prefix: "PREFIX", Anchor: "start"})
+	raw := bodyWith("PREFIX",
+		map[string]any{"role": "user", "content": "hi"},
+		map[string]any{"role": "assistant", "content": "yo"},
+	)
+	out, ok := s.Split(raw, "cn", "m")
+	if !ok {
+		t.Fatal("显式前缀且 system 恰好等于前缀时应拆分（只插锚点）")
+	}
+	msgs := decode(t, out)
+	if len(msgs) != 4 {
+		t.Fatalf("want 4 条（system+锚点+2 原消息），got %d: %v", len(msgs), msgs)
+	}
+	if msgs[0]["role"] != "system" || msgs[0]["content"] != "PREFIX" {
+		t.Fatalf("首条应为固定前缀 system：%v", msgs[0])
+	}
+	if msgs[1]["role"] != "user" || msgs[1]["content"] != "start" {
+		t.Fatalf("第二条应为固定锚点：%v", msgs[1])
+	}
+	if msgs[2]["content"] != "hi" || msgs[3]["content"] != "yo" {
+		t.Fatalf("原消息必须逐字不动：%v", msgs[2:])
+	}
+	// 不能追加以空 content 结尾的动态段消息。
+	if len(msgs[len(msgs)-1]) != 2 || msgs[len(msgs)-1]["content"] != "yo" {
+		t.Fatalf("不应追加空动态段：%v", msgs[len(msgs)-1])
+	}
+	// 幂等：已拆过的 body 再次拆分原样返回，不重复插锚点。
+	twice, ok := s.Split(out, "cn", "m")
+	if ok || string(twice) != string(out) {
+		t.Fatal("已带锚点的 body 再次拆分应原样返回")
+	}
+	// NoAnchor：没有可插的锚点，保持原样不拆。
+	noAnchor := New(Policy{Enabled: true, Prefix: "PREFIX", NoAnchor: true})
+	if out2, ok := noAnchor.Split(raw, "cn", "m"); ok || string(out2) != string(raw) {
+		t.Fatal("NoAnchor 时恰好等于前缀不应拆分")
+	}
+	// 自动探索没有该例外：锁定前缀恰好等于整条 system 时不拆。
+	explore := New(Policy{Enabled: true, AutoExplore: true, MinPrefixBytes: 1, ExploreSamples: 1})
+	if out3, ok := explore.Split(raw, "cn", "m"); ok || string(out3) != string(raw) {
+		t.Fatal("自动探索路径 system 恰好等于前缀不应拆分")
+	}
+}
+
 // 坏形态一律不拆、原样返回。
 func TestSplitBailsOnUnsafeShapes(t *testing.T) {
 	s := New(Policy{Enabled: true, Prefix: "PREFIX"})
@@ -74,8 +119,7 @@ func TestSplitBailsOnUnsafeShapes(t *testing.T) {
 		{"无 messages", []byte(`{"model":"m"}`)},
 		{"坏 JSON", []byte(`{"messages":`)},
 		{"前缀不匹配", bodyWith("OTHER tail")},
-		{"动态段为空", bodyWith("PREFIX   ")},
-		{"system 恰好等于前缀", bodyWith("PREFIX")},
+		{"动态段仅空白", bodyWith("PREFIX   ")},
 		{"空 body", []byte(``)},
 	}
 	for _, c := range cases {
@@ -133,7 +177,7 @@ func TestSplitSkipsAnchorBeforeToolResult(t *testing.T) {
 	}
 }
 
-// 幂等：对已拆分的 body 再拆一次不产生第二次拆分（system 已等于前缀 → 动态段为空）。
+// 幂等：对已拆分的 body 再拆一次不产生第二次拆分（system 已等于前缀且紧随锚点）。
 func TestSplitIdempotent(t *testing.T) {
 	s := New(Policy{Enabled: true, Prefix: "P"})
 	raw := bodyWith("P tail", map[string]any{"role": "user", "content": "hi"})

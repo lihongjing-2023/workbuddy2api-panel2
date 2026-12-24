@@ -161,7 +161,7 @@ func TestCacheWarmupBackoffAfterFailure(t *testing.T) {
 		t.Fatal("阈值 1 时首次应产出预热计划")
 	}
 	c.finishCacheWarm(plan.acctKey)
-	c.markCacheWarmFailed(plan.acctKey)
+	c.markCacheWarmFailed(plan.acctKey, 0)
 
 	// 退避期内：即使前缀仍热、账号未预热，也不再产出计划。
 	if again := c.noteCacheWarmPreparedForTest(raw, "u1"); again != nil {

@@ -37,6 +37,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"strings"
@@ -73,6 +74,11 @@ var cacheWarmFailBackoff = []time.Duration{
 
 // cacheWarmNoKeyLogEvery 「出站缺 prompt_cache_key」告警的限频周期（每个 域|模型 一条）。
 const cacheWarmNoKeyLogEvery = 10 * time.Minute
+
+// cacheWarmMinPinyinPrefixBytes 「必败预热」的字节门槛（只用于失败日志里的提示，
+// 不改变预热行为）：实测上游只对总长 ≥约 1024 token 的请求落盘，中英混排约 3 字节/token，
+// 取 3072 作为「肯定太短」的保守边界。
+const cacheWarmMinPinyinPrefixBytes = 3072
 
 // CacheWarmupPolicy 缓存预热策略（config cache_warmup 节的运行时形态）。
 //
@@ -150,11 +156,12 @@ type cacheWarmAcct struct {
 	warming   bool
 	// fails / failUntil 预热连续失败后的退避状态。
 	//
-	// 为什么需要：出站 body 一旦没有 prompt_cache_key（客户端不发会话标识、且部署的
-	// 二进制不注入），上游既不读也不写前缀缓存（实测：同一 body 连发两次都不命中，
-	// 补上该字段后第一条就命中）。此时预热必然「第 2 次仍未命中」，而旧逻辑只清
-	// warming、不记失败，于是**每个请求都白烧 2 次预热调用**，日志里刷满
-	// 「第 2 次预热未命中 → 兜底预热」的循环。这里按 1m/5m/15m/30m 退避，止住风暴。
+	// 为什么需要：有些前缀**注定预热不成功**——实测（2026-12-12）上游只对「总长
+	// ≥约 1024 token」的请求落盘：同一个 system 前缀 + 短 user 的请求连发三次都
+	// 命中 0，而同一前缀 + 长 user（prompt ≥1024）第一次写完第二次就命中。于是
+	// 「固定前缀只有几百 token」的预热串永远落不了盘，而旧逻辑只清 warming、不记
+	// 失败，**每个请求都白烧 2 次预热调用**，日志刷满「第 2 次预热未命中 → 兜底
+	// 预热」的循环。这里按 1m/5m/15m/30m 退避，止住风暴；短前缀的提示见失败日志。
 	fails     int
 	failUntil time.Time
 }
@@ -228,9 +235,8 @@ func (c *Client) applyCacheWarmAnchor(prepared []byte, realm, uid string) ([]byt
 		// 没有可预热的前缀：不插锚点、不计数。
 		return prepared, nil
 	}
-	// 出站没有 prompt_cache_key 时不预热：上游只在请求带该字段时才启用前缀缓存
-	// （实测：同一 body 连发两次都命中 0；补上该字段后第一条就命中 320）。
-	// 此时插锚点、记热度、发预热串都不会有任何效果，只会白烧调用并刷日志。
+	// 出站没有 prompt_cache_key 时跳过预热：无法保证预热串与真实请求落在同一个
+	// 缓存槽（上游按该字段区分缓存槽），插锚点、记热度、发预热串都可能是白烧。
 	cacheKey := strField(obj, "prompt_cache_key")
 	if cacheKey == "" {
 		c.warnMissingCacheKey(realm, bare)
@@ -414,7 +420,7 @@ func (c *Client) prewarmBeforeSend(ctx context.Context, a *auth.Auth, meta ChatM
 	if c.runCacheWarmup(wctx, a, meta, plan.prefix, plan.policy) {
 		c.markCacheWarmed(plan.acctKey)
 	} else {
-		c.markCacheWarmFailed(plan.acctKey)
+		c.markCacheWarmFailed(plan.acctKey, prefixBytesOf(plan.prefix))
 	}
 }
 
@@ -444,7 +450,7 @@ func (c *Client) markCacheWarmed(acctKey string) {
 // 触发场景几乎总是同一个：出站 body 没有 prompt_cache_key（上游不启用前缀缓存），
 // 或者上游这条链路不支持前缀缓存。退避只为止血——不让每个请求都白烧 2 次预热调用、
 // 把日志刷成循环；根因靠 warnMissingCacheKey 那条 WARN 定位。
-func (c *Client) markCacheWarmFailed(acctKey string) {
+func (c *Client) markCacheWarmFailed(acctKey string, prefixBytes int) {
 	now := time.Now()
 	c.cacheWarmMu.Lock()
 	cur := c.cacheWarmAcct[acctKey]
@@ -460,8 +466,15 @@ func (c *Client) markCacheWarmFailed(acctKey string) {
 	cur.failUntil = now.Add(backoff)
 	fails := cur.fails
 	c.cacheWarmMu.Unlock()
-	log.Printf("WARN: [warmup] 预热未确认命中（连续第 %d 次），%s 内不再尝试（查出站是否带 prompt_cache_key）",
-		fails, backoff)
+	// 短前缀是「必败预热」：上游只对总长 ≥约 1024 token 的请求落盘（实测同一个
+	// system 前缀 + 短 user 连发三次都 0 命中，换成 ≥1024 token 的请求第二次就中）。
+	// 这种情况直接点出来，避免把「前缀太短」误读成「账号/网关有问题」。
+	hint := ""
+	if prefixBytes > 0 && prefixBytes < cacheWarmMinPinyinPrefixBytes {
+		hint = fmt.Sprintf("；该前缀仅 %d 字节，低于上游 ≈1024 token 的落盘门槛，预热必然失败——考虑关掉这条前缀的预热（或让请求本身带上更长的上下文）", prefixBytes)
+	}
+	log.Printf("WARN: [warmup] 预热未确认命中（连续第 %d 次），%s 内不再尝试%s",
+		fails, backoff, hint)
 }
 
 // warnMissingCacheKey 出站 body 没有 prompt_cache_key 时的限频告警（每个 域|模型 一条/10m）。
@@ -483,7 +496,7 @@ func (c *Client) warnMissingCacheKey(realm, model string) {
 	}
 	c.cacheWarmNoKey[key] = now
 	c.cacheWarmMu.Unlock()
-	log.Printf("WARN: [warmup] 出站 body 没有 prompt_cache_key（model=%s realm=%s）：上游不会启用前缀缓存，已跳过锚点与预热。请确认客户端是否带 conversation_id、或部署的构建是否注入该字段",
+	log.Printf("WARN: [warmup] 出站 body 没有 prompt_cache_key（model=%s realm=%s），已跳过锚点与预热：无法保证预热串与真实请求共用同一缓存槽（浏览器/中转少了该字段时才会走到这里）",
 		model, realmKey(realm))
 }
 
@@ -589,9 +602,22 @@ func (c *Client) NoteCacheWarmupOutcome(a *auth.Auth, realm, model string, meta 
 		if c.runCacheWarmup(ctx, a, meta, prefix, p) {
 			c.markCacheWarmed(acctKey)
 		} else {
-			c.markCacheWarmFailed(acctKey)
+			c.markCacheWarmFailed(acctKey, prefixBytesOf(prefix))
 		}
 	}()
+}
+
+// prefixBytesOf 前导 system 块的字节数（短前缀提示用；非字符串内容记 0）。
+func prefixBytesOf(prefix cacheWarmPrefix) int {
+	n := 0
+	for _, raw := range prefix.systemMsgs {
+		if m, ok := raw.(map[string]any); ok {
+			if s, ok := m["content"].(string); ok {
+				n += len(s)
+			}
+		}
+	}
+	return n
 }
 
 // hotForAcctLocked 按账号键反查热度条目（键的后三段就是热度键）。

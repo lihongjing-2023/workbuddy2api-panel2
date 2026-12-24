@@ -15,6 +15,8 @@
 // 边界（保守，坏形态一律不拆、原样透传）：
 //   - 只动 messages[0] 且它必须是 role=system/developer + 字符串 content；
 //   - 前缀必须是该 system 的**逐字前缀**，动态段（余下部分）去空白后非空才拆；
+//     显式前缀下 system 恰好等于前缀时不加动态段消息，只补一条固定锚点后发出
+//     （已带锚点的 body 再次拆分幂等返回，不重复插）；
 //   - 前缀之后紧跟 role=tool 时不插锚点（tool 结果必须紧跟其 tool_calls，插一条 user
 //     会打断配对、上游 400），拆分与末尾追加照常；
 //   - 动态段追加在**末尾**（不是插在 tool 结果中间），不破坏 tool 配对；
@@ -302,12 +304,18 @@ func (s *Splitter) Split(body []byte, realm, model string) ([]byte, bool) {
 		return body, false
 	}
 	tail := text[len(prefix):]
-	if strings.TrimSpace(tail) == "" {
-		// system 恰好等于前缀：没有动态段可挪，拆了只会凭空多两条消息。
-		return body, false
-	}
-	// 锚点守卫：前缀之后紧跟 tool 结果时不插锚点（tool 结果必须紧跟其 tool_calls）。
 	insertAnchor := !p.NoAnchor && !nextIsTool(msgs, 1)
+	exactExplicit := false
+	if strings.TrimSpace(tail) == "" {
+		// 剩余部分去空白后为空：默认不拆。例外是**显式配置**前缀且 system 恰好
+		// 等于前缀（tail 为空）——既然手工配了前缀要拆，就只补一条固定锚点后发出，
+		// 让前缀以 user 结尾（上游前缀缓存/预热才认）；无动态段可挪，不追加空消息。
+		// 自动探索路径没有这个例外（探索锁定的前缀等于整条 system 时无意义）。
+		if tail != "" || len(st.explicit) == 0 || !insertAnchor || anchorAt(msgs, 1, p.Anchor) {
+			return body, false
+		}
+		exactExplicit = true
+	}
 	out := make([]any, 0, len(msgs)+2)
 	head := make(map[string]any, len(first))
 	for k, v := range first {
@@ -319,7 +327,9 @@ func (s *Splitter) Split(body []byte, realm, model string) ([]byte, bool) {
 		out = append(out, map[string]any{"role": "user", "content": p.Anchor})
 	}
 	out = append(out, msgs[1:]...)
-	out = append(out, map[string]any{"role": p.TailRole, "content": tail})
+	if !exactExplicit {
+		out = append(out, map[string]any{"role": p.TailRole, "content": tail})
+	}
 	obj["messages"] = out
 	nb, err := json.Marshal(obj)
 	if err != nil {
@@ -442,6 +452,22 @@ func isSystemRole(role string) bool {
 		return true
 	}
 	return false
+}
+
+// anchorAt 报告 msgs[idx] 是否就是拆分插入的固定锚点消息（仅 role/content 两键）。
+// 幂等守卫：显式前缀下 system 已等于前缀的 body 再拆时，紧邻 system 的锚点已在位，
+// 不能重复插入第二条锚点。
+func anchorAt(msgs []any, idx int, anchor string) bool {
+	if idx >= len(msgs) {
+		return false
+	}
+	m, ok := msgs[idx].(map[string]any)
+	if !ok || len(m) != 2 {
+		return false
+	}
+	role, _ := m["role"].(string)
+	content, _ := m["content"].(string)
+	return strings.TrimSpace(role) == "user" && content == anchor
 }
 
 // nextIsTool 报告 msgs[idx] 是否为 tool 结果消息（越界返回 false）。
