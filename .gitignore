@@ -59,3 +59,6 @@ server.exe
 
 # Local build artifacts (local-45/build.sh 的产物，不进仓库)
 /local-45/dist/
+
+# 本机采集的官方 SDK / Node 二进制（部署时解压使用，不进仓库）
+/deploy/device-token-wine/bundle/

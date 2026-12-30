@@ -1,0 +1,35 @@
+# 方案 A：在 Docker 容器内运行官方 Windows Turing SDK + Wine 内置设备令牌供给器。
+#
+# 前置：把 wb2a-device-token-wine.zip 解压到 ./deploy/device-token-wine/，
+# 得到 deploy/device-token-wine/bundle/{turing-sdk,node.exe,*.dll}，并执行：
+#   chmod -R a+rX ./deploy/device-token-wine/bundle
+#   chmod 777 ./wine-home
+#   echo "WB2A_API_KEY=$(openssl rand -hex 24)" >> .env
+#   mkdir -p auths data wine-home && cp -n config.example.json config.json
+#
+# 启动（x86_64 Linux 专用，ARM 不能用 Wine 跑 Windows .node）：
+#   docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d --build
+#
+# 本文件只覆盖镜像与供给器相关项，端口、config.json 挂载、api_key 等沿用主 compose。
+# 不启用本文件时，主 compose 与默认 Alpine 镜像行为完全不变。
+services:
+  wb2api:
+    image: wb2api-wine:local
+    pull_policy: build
+    build:
+      context: .
+      target: wine
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
+    environment:
+      - HOME=/home/app
+      - WB2A_DEVICE_TOKEN_SDK_DIR=/opt/turing-linux/turing-sdk
+      - WB2A_DEVICE_TOKEN_NODE=/opt/turing-linux/node.exe
+    volumes:
+      - ./deploy/device-token-wine/bundle/turing-sdk:/opt/turing-linux/turing-sdk:ro
+      - ./deploy/device-token-wine/bundle/node.exe:/opt/turing-linux/node.exe:ro
+      - ./deploy/device-token-wine/bundle/vcruntime140.dll:/opt/turing-linux/vcruntime140.dll:ro
+      - ./deploy/device-token-wine/bundle/vcruntime140_1.dll:/opt/turing-linux/vcruntime140_1.dll:ro
+      - ./deploy/device-token-wine/bundle/msvcp140.dll:/opt/turing-linux/msvcp140.dll:ro
+      # Wine 前缀持久化：容器以 uid 10001 运行，宿主机目录需可写。
+      - ./wine-home:/home/app

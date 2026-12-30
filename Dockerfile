@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VE
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/login ./cmd/login \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit
 
-FROM alpine:3.20
+FROM alpine:3.20 AS runtime
 # python3：login.sh 的 JSON 解析 / 签到 / 落盘；bash：shell 脚本体。
 RUN apk add --no-cache wget ca-certificates tzdata python3 bash \
  && adduser -D -u 10001 app \
@@ -36,6 +36,36 @@ RUN sed -i 's/\r$//' /app/login.sh /app/signin.sh /app/credit.sh && chmod 755 /a
 # 镜像不带真实配置：落 example 作为默认（生产由挂载卷 /app/config.json 覆盖）
 COPY config.example.json /app/config.json
 USER app
+EXPOSE 7863
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
+  CMD wget -qO- http://127.0.0.1:7863/healthz || exit 1
+ENTRYPOINT ["/app/wb2api", "-config", "/app/config.json"]
+
+# 可选运行阶段：带 Wine 的 Debian 镜像，供内置设备令牌供给器在容器内拉起
+# 官方 Windows 版 turing_sdk.node + node.exe（方案 A）。
+# 构建：docker build --target wine -t wb2api-wine:local .
+# 配套 compose：docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d --build
+# 默认阶段仍是上面的 alpine runtime；不配 SDK 时无需此镜像。
+FROM debian:bookworm-slim AS wine
+# wine64：加载 Windows 原生 turing_sdk.node / node.exe；
+# gcc-mingw-w64-x86-64：提供 x86_64-w64-mingw32-gcc，按需编译 N-API Win32 消息队列泵；
+# wget：HEALTHCHECK；python3/bash：login.sh 等脚本。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    wget ca-certificates tzdata python3 bash wine64 gcc-mingw-w64-x86-64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -u 10001 -m app
+WORKDIR /app
+COPY --from=build /out/wb2api /app/wb2api
+COPY --from=build /out/signin_bin /app/signin_bin
+COPY --from=build /out/login /app/login
+COPY --from=build /out/credit /app/credit
+COPY login.sh signin.sh credit.sh /app/
+COPY scripts/probe_active.py /app/scripts/probe_active.py
+RUN sed -i 's/\r$//' /app/login.sh /app/signin.sh /app/credit.sh && chmod 755 /app/login.sh /app/signin.sh /app/credit.sh
+COPY config.example.json /app/config.json
+USER app
+# Wine 首次启动写 $HOME/.wine；compose 将 ./wine-home 挂到 /home/app 持久化前缀。
+ENV HOME=/home/app
 EXPOSE 7863
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
   CMD wget -qO- http://127.0.0.1:7863/healthz || exit 1
