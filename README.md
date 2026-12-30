@@ -408,6 +408,8 @@ socks5h://127.0.0.1:1081
 
 HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`socks5h` 由代理解析。各节点复用独立连接池，沿用现有 DNS、TLS、响应头超时和流式空闲控制。禁用或删除只关闭空闲连接，在途请求继续完成。
 
+**WARP 节点（`warp://`）**：面板「代理池 → 添加 WARP」调 Cloudflare 匿名注册（`POST https://api.cloudflareclient.com/v0a4005/reg`，流程同 3x-ui）生成 X25519 密钥，并加一条 `warp://<分配的 IPv4>:<私钥 hex>@<endpoint IP>:2408` 节点。隧道在进程内用 `golang.zx2c4.com/wireguard` + netstack 实现，不起 mihomo/Xray 子进程、不需要 tun 权限，出站只走 IPv4，域名由隧道内 1.1.1.1 解析。私钥只存在 `proxy-pool.json` 的节点 URL 的 password 位，面板与接口显示为 `password_set`。测活、地区分组、绑定、改绑与普通节点完全一致。限制：部署机必须能出 UDP 2408；同一私钥只能建一个会话（一节点一份设备，随节点删除/重置关闭）；换出口 = 删除节点后重新添加；`warp://` 只由这个按钮生成，批量导入/订阅解析仍只认 `http`/`https`/`socks5`。代价是引入 wireguard-go 依赖（二进制约 +4MB）。
+
 自动测活默认每 60 秒运行，单次超时 10 秒，最多 8 个节点并发。默认检测 `https://www.workbuddy.cn/`，最终响应为 2xx/3xx 即成功。新增节点与重启后的节点先检测，首次成功后进入候选；连续失败 3 次自动禁用，之后连续成功 2 次恢复。面板可修改 URL、间隔、超时与阈值，也可单独或全部检测。手动禁用优先，检测成功仍保持禁用。业务限流、余额不足等响应不影响测活状态。
 
 `features.proxy_exit_lookup`（缺省 `true`，热生效）打开后，代理健康探测成功时**经该代理**向 `ip-api.com` 查一次出口画像（出口 IP、国家、省级地区、城市、住宅或机房、ISP、ASN），每个节点 6 小时内不重查，面板代理行显示出口信息，出口 IP 变化时打一行日志；账号代理下拉与「添加账号」出口下拉的选项也带上出口 IP 便于按出口选择。出口画像同时用于面板的地区自动分组和按地区自动分配；查不到就空着，归「未知地区」。用途包括排查「同一机房的多个出口一起被降权」和把不同账号分散到不同地区出口。不想让节点访问第三方时显式写 `false`；免费档只有明文 HTTP，代理运营方能看到这次请求。
@@ -419,6 +421,7 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET / POST | `/panel/api/proxies` | 列表与批量添加（`{"lines":"..."}`） |
+| POST | `/panel/api/proxies/warp` | 注册一个 Cloudflare WARP 匿名设备并加为节点（返回 `id`） |
 | PATCH / DELETE | `/panel/api/proxies/{id}` | 编辑（`name`、`url`、`password`、`enabled`）与删除 |
 | POST | `/panel/api/proxies/{id}/check` | 排队检测单个节点 |
 | POST | `/panel/api/proxies/check` | 排队检测所有节点 |
@@ -562,6 +565,7 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 - Linux / macOS 无系统托盘，**默认不自动打开浏览器**；需要时显式设 `WB2A_OPEN_BROWSER=1`，无头环境保持默认即可，不会每次启动去执行 `xdg-open`。
 - 服务器 / 容器部署**不搬凭证目录**：`auth_dir` 默认仍是程序目录 `./auths`（`%APPDATA%` 那套只在 Windows 生效），`auths/` + `data/` 的挂载与备份习惯不变，升级不需要改路径。
 - `login.sh` 默认仍写程序目录 `./auths`，与容器挂载流程一致；若服务端显式设置了 `auth_dir`（包括 Windows 桌面默认目录），给 `login.sh` 设同一个 `WB2A_AUTH_DIR` 指向**容器内实际路径**，不要直接写宿主 `$APPDATA` / `$XDG_CONFIG_HOME` 路径。备份 / 迁移也按实际 `auth_dir` 与 `state_file` 目录进行。
+- **默认配置里的 `api_key` 是公开占位符（`test_key`），不是密码**：镜像内 `/app/config.json` 拷自 `config.example.json`，而 `docker-compose.yml` 默认对外监听（`WB2A_LISTEN=0.0.0.0:7863` + 端口映射）。程序现在**拒绝**在非回环监听下用空 `api_key` 或 `test_key` 启动（面板保存配置时同样拦），compose 部署请在 `.env` 里设 `WB2A_API_KEY=<随机串>`（`openssl rand -hex 24`）或改挂载的 `config.json`。曾经用 `test_key` 对外跑过的实例，换 key 之后还要轮换账号凭证（`accounts/export` 导出的 access/refresh token 都在公开 key 后面）。
 
 ## 🪟 Windows 常驻运行（开机自启 + 崩溃重启）
 

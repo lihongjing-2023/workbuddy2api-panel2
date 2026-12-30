@@ -27,7 +27,7 @@ const ClientVersion = "2.176.0"
 
 // ClientUA 设备授权链路的 User-Agent（CodeBuddy CLI 家族形态）。
 //
-// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.13.1 国内 / 5.12.5 国际）的设备码
+// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.13.2 国内 / 5.13.4 国际）的设备码
 // 三端点实测发的是桌面端 RPC 族 UA，见 Site.UserAgent。
 const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 
@@ -37,22 +37,29 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // + resources/install-manifest.json appVersion 三处一致。
 // CLI 段 = 该包 cli/package.json 的 @genie/agent-cli，**随包走**。
 //
-// 国内侧 2026-12-16 按本机 5.13.1 分发包重采：install-manifest appVersion
-// = 5.13.1，cli/product.json genieVersion = 5.13.1，内置 CLI 升到 2.185.0
+// 国内侧 2026-12-25 按本机 5.13.2 分发包重采：install-manifest appVersion
+// = 5.13.2，cli/product.json genieVersion = 5.13.2，内置 CLI 仍为 2.185.0
 // （cli/package.json @genie/agent-cli version，客户端 resolveBundledCliUserAgent()
 // 原样拼成 `CLI/<ver>`）。
 //
-// 国际侧 2026-12-16 按本机 5.12.5 分发包（D:/software/WorkBuddyAI）重采：
-// install-manifest appVersion = 5.12.5，cli/product.json genieVersion = 5.12.5，
-// 内置 CLI 仍为 2.181.0（cli/package.json @genie/agent-cli）。
+// 国际侧 2026-12-25 按本机 WorkBuddy AI 5.13.4 分发包重采：install-manifest
+// appVersion = 5.13.4，cli/product.json genieVersion = 5.13.4（productName
+// "WorkBuddy AI"、applicationName workbuddy-ai、isOversea true），内置 CLI 升到
+// 2.185.0（5.12.5 的 2.181.0 → 2.185.0，与国内版并档）。
 // 2026-12-02 那次 5.11.7 真机 /v2/plugin/auth/token/refresh 抓包只用来定 UA 形态
 // （`workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`），版本段按当前包走。
-// 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包，已过期。
+// 旧值 5.13.1 / 5.12.5 / 2.181.0 来自上一轮分发包，已过期。
 const (
-	ClientVersionWorkBuddyCN  = "5.13.1"
-	ClientVersionWorkBuddyGL  = "5.12.5"
+	ClientVersionWorkBuddyCN  = "5.13.2"
+	ClientVersionWorkBuddyGL  = "5.13.4"
 	ClientVersionBuiltinCLICN = "2.185.0"
-	ClientVersionBuiltinCLIGL = "2.181.0"
+	ClientVersionBuiltinCLIGL = "2.185.0"
+	// 官方 Linux 桌面包 5.11.8（内置 CLI 2.176.0）。运行期同一组数字在
+	// internal/upstream/headers.go 的 defaultClientVersionLinux：登录链路必须与
+	// 运行期同一个身份，否则授权页 version 停在 5.13.2（issue #462）。
+	// 证据：2026-12-22 真机抓包（cv-superding/WorkBuddy-Switch2api#18）。
+	ClientVersionLinuxCN         = "5.11.8"
+	ClientVersionBuiltinCLILinux = "2.176.0"
 )
 
 // 站点标识（对外 API 取值）。
@@ -82,12 +89,12 @@ type Site struct {
 	// 2026-10-30 真机实测：这三条走的是桌面端 **RPC 族** UA，与业务链路同源，
 	// 不是 `CLI/<ver> CodeBuddy/<ver>`：
 	//
-	//	CN 5.13.1  WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
-	//	GL 5.12.5  workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
+	//	CN 5.13.2  WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
+	//	GL 5.13.4  workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0
 	//
 	// 形态结论来自 10-30 那轮（当时代码装的是 GL 5.9.4），版本段按当前分发包走：
 	// 2026-12-02 本机 5.11.7 抓包的 /v2/plugin/auth/token/refresh 实测同样是 RPC 族形态；
-	// 版本段 5.12.5 / CLI 2.181.0 取自当前 5.12.5 分发包（静态，未重抓）。
+	// 版本段取自当前分发包（2026-12-25 静态拆包：CN 5.13.2 / GL 5.13.4，CLI 两侧都是 2.185.0）。
 	//
 	// 空 = 保留 ClientUA（CodeBuddy CLI 家族），仅供未复核的站点兜底。
 	UserAgent string
@@ -104,9 +111,9 @@ type Site struct {
 	// 并编进回调地址——它确实被读取，不是装饰。空 = 不加（未复核站点）。
 	//
 	// 国际版取同一个包版本：2026-11-14 那轮 GL 原文是 `version=5.9.4`，与当时装的
-	// 分发包一致。当前分发包 5.12.5，本仓没有 5.12.5 的授权链接抓包（已登录，无法
+	// 分发包一致。当前分发包 5.13.4，本仓没有 5.13.4 的授权链接抓包（已登录，无法
 	// 复现登录流程），但「写自己的包版本」这条规则在 CN 侧已被风险上下文读取验证，
-	// 故按包版本跟到 5.12.5，而不是停在旧包号。
+	// 故按包版本跟到 5.13.4，而不是停在旧包号。
 	Version string
 }
 
@@ -118,8 +125,8 @@ type Site struct {
 // authentication.attributes.platform（**不是** 顶层 platform 字段，那个是 "CLI"）。
 // 2026-10-30 真机实测：
 //
-//	CN 5.13.1  POST /v2/plugin/auth/state?platform=workbuddy
-//	GL 5.12.5  POST /v2/plugin/auth/state?platform=workbuddy-ai
+//	CN 5.13.2  POST /v2/plugin/auth/state?platform=workbuddy
+//	GL 5.13.4  POST /v2/plugin/auth/state?platform=workbuddy-ai
 //
 // 旧实现一律发 platform=CLI —— 取了顶层字段，两个真机形态都不符。
 var (
@@ -166,6 +173,18 @@ func For(id string) Site {
 
 // Default 缺省站点（国内站）。
 func Default() Site { return siteCN }
+
+// AsLinuxClient 返回版本身份换成官方 Linux 桌面包的副本：授权页 version 与设备码
+// UA 都取 5.11.8 / CLI 2.176.0，UA 形态不变（与 GL 版「形态照抓包、版本段照分发包」
+// 同一规则）。国际版没有 Linux 包，原样返回。
+func (s Site) AsLinuxClient() Site {
+	if s.ID != SiteCN {
+		return s
+	}
+	s.Version = ClientVersionLinuxCN
+	s.UserAgent = "WorkBuddy/" + ClientVersionLinuxCN + " WorkBuddy/" + ClientVersionLinuxCN + " CLI/" + ClientVersionBuiltinCLILinux
+	return s
+}
 
 // ForRealm 按 realm 映射站点：global → 旧桌面端 workbuddy.ai（历史行为，保证
 // 只传 realm 的老调用方语义不变），cn → 国内站。
@@ -270,8 +289,8 @@ func (s Site) host() string {
 // login/account 只发后三个（它已带 Bearer，唯一缺的是「账号信息还没落库」）。
 func sentinelNo(noAuth bool) map[string]string {
 	out := map[string]string{
-		"X-No-User-Id":        "true",
-		"X-No-Enterprise-Id":  "true",
+		"X-No-User-Id":         "true",
+		"X-No-Enterprise-Id":   "true",
 		"X-No-Department-Info": "true",
 	}
 	if noAuth {
@@ -298,6 +317,16 @@ func (s Site) HeadersForState(deviceToken string) map[string]string {
 	}
 	if deviceToken != "" {
 		h["X-Device-Token"] = deviceToken
+	}
+	// 国内版 5.13.1 起 /v2/plugin/auth/state 附加的设备头（国际版 5.12.4 尚未引入，不发）。
+	// X-Device-Id / X-Channel-Device-Id 官方是持久化的随机 UUID v4；网关没有可持久化的
+	// 设备身份，按请求随机生成一个 v4 形态的小写 UUID 即可（同为合法形态）。
+	if s.Realm == RealmCN {
+		if id := NewLoginSessionID(); id != "" {
+			h["X-Device-Id"] = id
+			h["X-Channel-Device-Id"] = id
+		}
+		h["X-Device-Name"] = "MacBook%20Pro"
 	}
 	return h
 }
@@ -386,7 +415,7 @@ func CodeFatal(code int) bool {
 // DecorateAuthURL 按真机实测补齐授权链接参数（对应官方的 appendHostLoginJourneyParams /
 // appendAuthUrlParams / appendLoginPageHintParams）：
 //
-//	version=<site.Version>      官方写自己的包版本（CN 5.13.1 / GL 5.12.5，与 UA 同源）；
+//	version=<site.Version>      官方写自己的包版本（CN 5.13.2 / GL 5.13.4，与 UA 同源）；
 //	                            CN 授权页会把它转给 console/auth/risk-context 并编进回调
 //	loginSessionId=<id>         官方客户端本地生成的登录会话标识；只对 platform=workbuddy
 //	                            （CN）追加，授权页读它并原样带进 signin-callback
@@ -394,10 +423,12 @@ func CodeFatal(code int) bool {
 //
 // 2026-11-14 两侧真机链接原文（脱敏）：
 //
-//	CN : /login?platform=workbuddy&state=…&version=5.13.1&loginSessionId=<uuid>
+//	CN : /login?platform=workbuddy&state=…&version=<CN 包版本>&loginSessionId=<uuid>
 //	          &traceparent=00-…&login_owner_id=<uuid>&ww_device_nonce=<nonce>
+//
 // GL : /login/?platform=workbuddy-ai&state=…&version=<GL 包版本>
-//      （2026-11-14 那轮原文是 version=5.9.4，库里装的就是 5.9.4）
+//
+//	（2026-11-14 那轮原文是 version=5.9.4，库里装的就是 5.9.4）
 //
 // traceparent / login_owner_id 是客户端自己的链路与宿主标识，本仓没有等价物，
 // 不伪造（错值比缺值更容易被判异常）。

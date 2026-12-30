@@ -282,7 +282,7 @@ func SoftRateResetLoc() *time.Location { return softRateResetLoc }
 // ponytail: 两者共用一套模型级判定；TTL 不共用——6004 带额度窗口（有墙钟时对齐，
 // 没有时退避），14003 是瞬时繁忙，由 CooldownModelBusy 给独立短档（60s 起、封顶 3m），
 // 不套 soft_rate 的 600s→2h 阶梯。
-const modelRateLimitCodes = "6004|14003"
+const modelRateLimitCodes = "6004|14003|14024"
 
 // modelBusyCode 「当前模型请求繁忙」的业务 code（modelRateLimitCodes 的子集）。
 const modelBusyCode = "14003"
@@ -793,6 +793,11 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusTooManyRequests && hasBusinessCode(body, "14018") {
 		return ErrHardCredit
 	}
+	// 14024 UsageLimitExceededModelPool：该模型到达使用限额，账号与其它模型仍可用。
+	// 不分状态码一律归按模型软限流（配合 IsModelRateLimit 的 14024 → 只冷却 (账号,模型)）。
+	if hasBusinessCode(body, "14024") {
+		return ErrSoftRate
+	}
 	// 6020「queue.waiting.title」/ 6021「queue.full.title」渠道级排队/队列满：上游
 	// 容量信号，不是账号限流。判在 429 兜底之前——按 ErrSoftRate 罚号会与全冷却兜底
 	// 互相喂（兜底把冷却号再送上游，再撞又续订 600s），把几秒的排队放大成整段时间
@@ -1130,11 +1135,16 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.5 分发包）。
+	// 空 = 内置默认（对齐官方 CN 5.13.2 / GL 5.13.4 分发包）。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN 分发包内置 CLI 2.185.0，GL 为 2.181.0）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN / GL 分发包内置 CLI 都是 2.185.0）。
 	CliVersion string
+
+	// ClientPlatform 出站客户端平台身份（实验，upstream.client_platform）："linux" =
+	// 按官方 Linux 桌面端出站（仅 CN 号，见 headers.go linuxClientFor）；空 = Windows 桌面端。
+	// 仅装配期写入（改后需重启），请求路径只读。
+	ClientPlatform string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 	// 空 = 旧行为：X-Product="SaaS"，不设 X-IDE-*（向后兼容，不突变归因）。
@@ -1144,12 +1154,26 @@ type Client struct {
 	// 缺省 false（反代安全边界）；handler 在 chat 路径按请求把 clientIP 传入 ChatStream。
 	PassthroughIP bool
 
-	// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底来源：config upstream.device_token。
-	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
+	// DeviceToken 设备风控 Token（X-Device-Token 头）静态全局兜底来源：config upstream.device_token。
+	// 解析优先级见 internal/upstream/device_token.go（按号推送 > 文件/目录 > 全局推送（含内置供给器） > 账号 > 本项）。
 	DeviceToken string
 
-	// DeviceTokenFile 设备 token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
+	// DeviceTokenFile 设备 token 文件（或按号目录）路径，5 秒热读缓存。
 	DeviceTokenFile string
+
+	// DeviceTokenIntl 国际版是否也发送 X-Device-Token（默认 false：只在 CN 发）。
+	DeviceTokenIntl bool
+
+	// dtCfgMu 保护上面三个配置字段（面板保存配置热生效，与请求路径并发读写）。
+	dtCfgMu sync.RWMutex
+
+	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（不落盘）。
+	dtPushMu     sync.RWMutex
+	dtPushGlobal *pushedDeviceToken
+	dtPushByUID  map[string]*pushedDeviceToken
+
+	// dtFeed 内置 SDK 设备令牌供给器状态（见 device_token_feeder.go）。
+	dtFeed deviceTokenFeeder
 
 	ChatBaseCN    string
 	BillingBaseCN string
@@ -1485,7 +1509,8 @@ func (c *Client) prepareBodyWithWarm(body []byte, realm, uid, conversationID, co
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	out, requested, effort := prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
+	// cliVersion 供 extra_vars.harnessMetadata.harnessVersion 用（与出站 UA 的 CLI/ 段同源）。
+	out, requested, effort := prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm))
 	// 缓存预热锚点（见 cache_warmup.go）：策略未启用/模型不在清单内时零改动原样返回。
 	out, plan := c.applyCacheWarmAnchor(out, realm, uid)
 	return out, requested, effort, plan
@@ -1803,20 +1828,20 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 	if c.renewed == nil {
 		c.renewed = make(map[string]*refreshResult)
 	}
-	if !force {
-		// 60s 宽限只服务于「按需刷新」：请求路径/旧快照在并发窗口内复用结果。
-		// 强制刷新（keepalive）必须真正问一次上游——它同时承担 12153 连续失败
-		// 计数；若强制调用也吃宽限，上游不换 RT 时会把后续真失败掩盖成成功。
-		if r, ok := c.renewed[key]; ok && time.Since(r.at) < refreshGrace {
-			c.refreshMu.Unlock()
-			log.Printf("refresh %s: reuse result within %s", logfmt.Label(a.UID, a.Nickname), refreshGrace)
-			return c.applyRefresh(a, r, atBefore, rtSnapshot)
-		}
-	}
 	if call, ok := c.refreshing[key]; ok {
 		c.refreshMu.Unlock()
 		<-call.done
 		return c.applyRefresh(a, call.res, atBefore, rtSnapshot)
+	}
+	if r, ok := c.renewed[key]; ok && time.Since(r.at) < refreshGrace {
+		// 旧快照携带的 RT 已经轮换时，强制求证也不能再次消费它。
+		// RT 未轮换则继续向上游求证，不能用缓存成功掩盖后续的 12153。
+		rotated := r.refreshToken != "" && r.refreshToken != rtSnapshot
+		if !force || rotated {
+			c.refreshMu.Unlock()
+			log.Printf("refresh %s: reuse result within %s", logfmt.Label(a.UID, a.Nickname), refreshGrace)
+			return c.applyRefresh(a, r, atBefore, rtSnapshot)
+		}
 	}
 	call := &refreshCall{done: make(chan struct{})}
 	c.refreshing[key] = call
@@ -1845,8 +1870,10 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 	}()
 
 	res := c.doRefresh(a, rtSnapshot)
+	// 先写回共享账号，再移除在途记录并唤醒等待者。写回期间不持有 refreshMu。
+	err := c.applyRefresh(a, res, atBefore, rtSnapshot)
 	finish(res)
-	return c.applyRefresh(a, res, atBefore, rtSnapshot)
+	return err
 }
 
 // doRefresh 只做网络刷新，不写回。调用方已保证同一 RT 只有它一个 leader。
@@ -3051,6 +3078,7 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	// X-Client-*：真机 /v3/config 3/3 条都带（含 CLI 两段式 UA 那条），
 	// 证明注入挂在共享 HTTP 层而非某个 RPC 模块上。按 realm 隔离注入。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	resp, err := c.do(req, a, false)
 	if err != nil {
 		return nil, nil, err
@@ -3291,6 +3319,38 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	// 面额降序：大包一眼可见，正是差异最可能出现的地方。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Size > out[j].Size })
 	return out, sumRemain, sumSize, nil
+}
+
+// ExpiryBucketsFromPackages 把积分包列表聚合成按自然日（UTC+8）的到期桶：
+// 口径与 UserResourceSnapshot 的 CN 分桶段一致（跳过 remain<=0、无到期、已过期），
+// 供 /panel/api/packages 拿到上游权威包列表后回写池内到期快照（issue #450）。
+func ExpiryBucketsFromPackages(packs []CreditPackage, now time.Time) []ExpiryBucket {
+	byDate := make(map[string]*ExpiryBucket)
+	for _, pk := range packs {
+		if pk.Remain <= 0 || pk.ExpiresAt <= 0 {
+			continue
+		}
+		end := time.UnixMilli(pk.ExpiresAt).In(softRateResetLoc)
+		if !end.After(now) {
+			continue
+		}
+		day := end.Format("2006-01-02")
+		b, seen := byDate[day]
+		if !seen {
+			byDate[day] = &ExpiryBucket{Date: day, ExpireAt: end, Remain: pk.Remain}
+			continue
+		}
+		if end.Before(b.ExpireAt) {
+			b.ExpireAt = end
+		}
+		b.Remain += pk.Remain
+	}
+	out := make([]ExpiryBucket, 0, len(byDate))
+	for _, b := range byDate {
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return out
 }
 
 func (c *Client) UserResource(a *auth.Auth) (remain, total int64, err error) {

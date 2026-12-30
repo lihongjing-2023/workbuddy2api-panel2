@@ -340,7 +340,7 @@ func TestPrepareBodyNoThinkSurvivesPipeline(t *testing.T) {
 			Enabled: true, ClientPriority: true, DefaultEffort: "high",
 			ModelDefaults: map[string]string{"cn:hy4flash-free": "no_think"},
 			NoThinkModels: []string{"cn:hy4flash-free"},
-		}, "", "", false, 0, "", "")
+		}, "", "", false, 0, "", "", "")
 	if effective != EffortNoThink || requested != "" {
 		t.Fatalf("requested=%q effective=%q want \"\" / no_think", requested, effective)
 	}
@@ -453,7 +453,7 @@ func TestPrepareBodyModelMappingOffReachesHy4(t *testing.T) {
 	} {
 		out, _, effective := prepareBodyOpt([]byte(raw), false, false,
 			map[string][]string{"hy4flash-free": {"high"}, "hy4flash": {"high"}},
-			nil, nil, "cn", policy, "", "", false, 0, "", "")
+			nil, nil, "cn", policy, "", "", false, 0, "", "", "")
 		if effective != EffortNoThink {
 			t.Errorf("%s: effective=%q want no_think", raw, effective)
 		}
@@ -468,7 +468,7 @@ func TestPrepareBodyModelMappingOffReachesHy4(t *testing.T) {
 	out, _, _ := prepareBodyOpt(
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"no_think"}`),
 		false, false, map[string][]string{"deepseek-v4.1-flash": {"low", "high", "max", "off"}},
-		nil, nil, "cn", policy, "", "", false, 0, "", "")
+		nil, nil, "cn", policy, "", "", false, 0, "", "", "")
 	var obj map[string]any
 	if err := json.Unmarshal(out, &obj); err != nil {
 		t.Fatalf("出站体不是 JSON: %v (%s)", err, out)

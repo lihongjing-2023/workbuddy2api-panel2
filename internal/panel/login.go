@@ -27,6 +27,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 const (
@@ -57,6 +58,17 @@ func siteOrDefault(id string) loginSite { return siteResolver(id) }
 // 新代码应直接用 siteOrDefault（官方国际站要显式 site=intl）。
 // 走 siteResolver 而非直接查表，使单测能把两站点都指到 httptest 服务器。
 func siteForRealm(realm string) loginSite { return siteResolver(loginsite.ForRealm(realm).ID) }
+
+// loginSite 登录链路实际使用的站点身份：upstream.client_platform=linux 时国内站换成
+// Linux 包的版本段（#462：授权页 version 与设备码 UA 必须与运行期同一个身份）。
+// 之后 poll 按 sess.site 重解析也走这里，避免 auth/state 与 token/account 两个身份。
+func (p *Panel) loginSite(id string) loginSite {
+	s := siteResolver(id)
+	if p.cfg.Upstream != nil && p.cfg.Upstream.ClientPlatform == "linux" {
+		return s.AsLinuxClient()
+	}
+	return s
+}
 
 // loginEndpointsFor 按站点返回设备授权三端点（auth/state、token、account）+ Origin。
 func loginEndpointsFor(s loginSite) (state, token, account, origin string) { return s.Endpoints() }
@@ -156,8 +168,14 @@ func stateHeaders(site loginSite, deviceToken string) map[string]string {
 }
 
 // tokenHeaders GET /v2/plugin/auth/token 的头族（真机唯一不带 x-domain 的端点）。
-func tokenHeaders(site loginSite) map[string]string {
-	return site.HeadersForToken()
+// 配置了设备令牌时一并带上 X-Device-Token：补上令牌的 session 从签发（换 token）
+// 那一刻就带设备证明，避免登录后仍被判成无设备 session（issue #438 对照样本）。
+func tokenHeaders(site loginSite, deviceToken string) map[string]string {
+	h := site.HeadersForToken()
+	if deviceToken != "" {
+		h["X-Device-Token"] = deviceToken
+	}
+	return h
 }
 
 // accountHeaders GET /v2/plugin/login/account 的头族（带 Bearer，x-no-authorization 缺席）。
@@ -267,15 +285,33 @@ func loginDeviceNonce() string {
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出）
 func loginDeviceToken() string {
-	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
 		return v
 	}
 	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
-			return strings.TrimSpace(string(b))
+			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+				return v
+			}
 		}
 	}
 	return ""
+}
+
+// deviceTokenFor 登录链路的设备令牌：先按环境变量取，未配置则复用 upstream 的
+// 外部来源（目录 default.txt / 单文件 / 全局推送 / 静态配置）。国际版登录站点默认
+// 不发该头（upstream.device_token_intl=true 才发）。空 = 不发。
+func (p *Panel) deviceTokenFor(site loginSite) string {
+	if v := loginDeviceToken(); v != "" {
+		return v
+	}
+	if p == nil || p.cfg.Upstream == nil {
+		return ""
+	}
+	if site.Realm == loginsite.RealmGlobal && !p.cfg.Upstream.DeviceTokenIntlEnabled() {
+		return ""
+	}
+	return p.cfg.Upstream.LoginDeviceToken()
 }
 
 // loginRoute 一次登录（加号）的出站出口。零值 = 直连（loginHTTP 原样出网）；
@@ -405,7 +441,7 @@ func bindLoginProxy(m *proxypool.Manager, uid, proxyID string, auto bool, region
 // 兼容老前端 {"realm":"global"} → 旧桌面端 workbuddy.ai（零回归）。
 // state 会话记站点，poll 用同一站点取 token/落盘。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
-	site := siteOrDefault("")
+	site := p.loginSite("")
 	proxyChoice := ""
 	if r.Body != nil {
 		var reqBody struct {
@@ -417,9 +453,9 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			proxyChoice = reqBody.Proxy
 			if reqBody.Site != "" {
 				// site 显式优先（官方国际站走 site=intl）。
-				site = siteOrDefault(strings.ToLower(strings.TrimSpace(reqBody.Site)))
+				site = p.loginSite(strings.ToLower(strings.TrimSpace(reqBody.Site)))
 			} else {
-				site = siteForRealm(reqBody.Realm)
+				site = p.loginSite(loginsite.ForRealm(reqBody.Realm).ID)
 			}
 		}
 	}
@@ -432,7 +468,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 四个 x-no-*。
-	data, status, err := doJSON(route, http.MethodPost, epState, stateHeaders(site, loginDeviceToken()), []byte("{}"), site)
+	data, status, err := doJSON(route, http.MethodPost, epState, stateHeaders(site, p.deviceTokenFor(site)), []byte("{}"), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -517,7 +553,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		p.loginMu.Unlock()
 	}()
-	pollSite := siteOrDefault(sess.site)
+	pollSite := p.loginSite(sess.site)
 	_, epToken, epAcct, _ := loginEndpointsFor(pollSite)
 	// 与 loginStart 同一条出口：auth/state 在 A 出口签发、token/account 从 B 出口取，
 	// 在上游看来是两次无关的访问（同一 state 换了来源 IP）。
@@ -527,7 +563,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	//   11217（RetryFetchToken）→ 还没登完，继续轮询；
 	//   12005/11212/11216（席位满/许可证过期/试用到期）→ 终态，立刻把上游 msg
 	//   抛给前端并停轮询（官方 SignLicenseError 行为），不再空转到 TTL。
-	tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite), nil, pollSite)
+	tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite, p.deviceTokenFor(pollSite)), nil, pollSite)
 	if err != nil {
 		var envErr *loginEnvelopeError
 		if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
@@ -618,6 +654,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
+		DeviceToken:  p.deviceTokenFor(pollSite),
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
 	// global 登录：落盘 auth.realm=global（Realm() 按此判域；不写则依赖 domain 后缀回落）。

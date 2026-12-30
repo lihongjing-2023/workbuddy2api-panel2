@@ -427,6 +427,13 @@ func (p *Panel) routes() {
 	// 对话级积分归集：一次对话花了多少（只读，扫请求归档，受归档保留期限制）。
 	p.mux.HandleFunc("GET /panel/api/usage/conversations", p.usageConversations)
 	p.mux.HandleFunc("GET /panel/api/model_probes", p.modelProbes)
+	// 外部设备令牌（X-Device-Token）内存推送 API（见 device_token.go）。
+	p.mux.HandleFunc("GET /panel/api/device_token", p.deviceTokenGet)
+	p.mux.HandleFunc("PUT /panel/api/device_token", p.deviceTokenPut)
+	p.mux.HandleFunc("DELETE /panel/api/device_token", p.deviceTokenDelete)
+	p.mux.HandleFunc("POST /panel/api/device_token/refresh", p.deviceTokenRefresh)
+	p.mux.HandleFunc("PUT /panel/api/accounts/{uid}/device_token", p.accountDeviceTokenPut)
+	p.mux.HandleFunc("DELETE /panel/api/accounts/{uid}/device_token", p.accountDeviceTokenDelete)
 	p.mux.HandleFunc("GET /panel/api/config", p.getConfig)
 	p.mux.HandleFunc("POST /panel/api/config", p.saveConfig)
 	// 模型缓存时间统计（辅助设置会话粘性）：每模型样本统计与建议 TTL。
@@ -1810,6 +1817,10 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	// 账号删除时清掉它对应的内存推送设备令牌（社区口径：随账号清理，防残留串号）。
+	if p.cfg.Upstream != nil {
+		p.cfg.Upstream.ClearPushedDeviceToken(uid)
+	}
 	fileMsg := ""
 	if a.FilePath != "" {
 		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
@@ -2146,12 +2157,19 @@ func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
-// packages 返回全部账号的积分包构成，供「积分构成」视图对比。
+// packages 返回全部启用账号的积分包构成，供「积分构成」视图对比。
 //
 // 逐个账号向上游查（并发有上限，避免瞬时打满上游限流），失败只在对应账号上
 // 标 error，不影响其它账号——一个号 token 失效不该让整页空白。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
-	accts := p.cfg.Pool.List()
+	all := p.cfg.Pool.List()
+	accts := make([]pool.Status, 0, len(all))
+	for _, s := range all {
+		if s.Disabled {
+			continue
+		}
+		accts = append(accts, s)
+	}
 	type row struct {
 		UID      string                   `json:"uid"`
 		Nickname string                   `json:"nickname"`
@@ -2187,6 +2205,11 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 				it.Error = err.Error()
 				out[i] = it
 				return
+			}
+			// CN 个人号：顺手把上游权威包分布写回池内到期桶（issue #450）。零额外上游
+			// 请求；企业/静态 Key/国际版走别的额度路径，不写回（避免把它们的桶清空）。
+			if !a.UsesEnterpriseBilling() && !a.IsGlobal() {
+				p.cfg.Pool.SetExpiryBuckets(s.UID, poolExpiryBuckets(upstream.ExpiryBucketsFromPackages(packs, time.Now())))
 			}
 			it.Packages = packs
 			it.Remain = remain

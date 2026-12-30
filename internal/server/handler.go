@@ -363,6 +363,9 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// gw401 并发网关 401 合并（gateway401.go）：同账号并发在途请求同时吃 401 时
+	// 只做一次 refresh 求证、只计一次 session dead（issue #438）。进程内状态。
+	gw401 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
 	restrict    restrictionGate
 	taskMu      sync.Mutex
@@ -791,11 +794,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		// quota     = 可用号的总额度。三者分开写，避免读者猜。
 		"credits": func() map[string]any {
 			available, snapshot, quota, byRealm := h.creditsSummary("")
+			// today_used 今日（本地自然日 00:00 起）实测扣费积分合计，来自
+			// usage.Recorder 的逐请求 usage.credit（与 /panel/api/usage 同口径）。
+			// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只是
+			// 下界；这里是上游末帧 usage.credit 的实测累计（未观测到 credit 的请求不计）。
+			todayUsed, todayByRealm := h.todayCreditsUsed()
 			return map[string]any{
-				"available": available,
-				"snapshot":  snapshot,
-				"quota":     quota,
-				"by_realm":  byRealm,
+				"available":           available,
+				"snapshot":            snapshot,
+				"quota":               quota,
+				"by_realm":            byRealm,
+				"today_used":          todayUsed,
+				"today_used_by_realm": todayByRealm,
 			}
 		}(),
 		"redis_mode": redisMode,
@@ -896,6 +906,25 @@ func (h *Handler) creditsSummary(realm string) (available, snapshot, quota int64
 		agg["quota"] += st.CreditsTotal
 	}
 	return
+}
+
+// todayCreditsUsed 今日（本地自然日 00:00 起）实测扣费积分合计及分域值。
+// 数据源：usage.Recorder 的逐请求 usage.credit 累计（与 /panel/api/usage 同口径）。
+// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只 是下界；
+// 这里是上游末帧 usage.credit 的实测累计（未 观测到 credit 的请求不计）。
+func (h *Handler) todayCreditsUsed() (float64, map[string]float64) {
+	byRealm := map[string]float64{}
+	if h.cfg.Usage == nil {
+		return 0, byRealm
+	}
+	now := time.Now()
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	snap := h.cfg.Usage.SnapshotWindow(usage.Window{From: start, To: now}, nil, nil)
+	for _, row := range snap.ByRealm {
+		byRealm[row.Key] = row.Credits
+	}
+	return snap.Totals.Credits, byRealm
 }
 
 // dynamicModelsCache 动态模型缓存。
@@ -1997,15 +2026,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// stickyResolvedUID 解析阶段拿到的绑定号（之后可能被 demote/unbind 清空 stickyUID，
 	// 但这个值保留，用来在成功时判断「最终服务号是不是原绑定号」→ rebind）。
 	stickyResolvedUID := ""
-	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：仅当本次确实存在窗口内
-	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
-	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
-	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
-	expiringBypass := h.cfg.Pool != nil && h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：
+	//   - bypass=true（expiring_first_bypass_sticky）且存在硬路由候选：所有请求（含已绑定会话）都绕过粘性；
+	//   - bypass=false 且存在硬路由候选：只有**没有绑定记录的新会话**绕过粘性，
+	//     旧会话继续走原绑定号（保护前缀缓存）；
+	//   - 无硬路由候选：粘性正常解析/生效。
+	// 请求成功仍照常 Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
+	hasExpiringFirst := h.cfg.Pool != nil && h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+	bypassExpiringSticky := hasExpiringFirst && h.cfg.Pool.ExpiringFirstBypassSticky()
 	switch {
 	case h.cfg.Session == nil || !stickAllowed:
 		stickyState = reqlog.StickyDisabled
-	case bindKey == "" || expiringBypass:
+	case bindKey == "" || bypassExpiringSticky:
+		stickyState = reqlog.StickyNoKey
+	case hasExpiringFirst && !h.cfg.Session.HasBindingForModel(bindKey, stickyModel):
+		// bypass=false + 硬路由存在：没有 binding 的新会话不在这里分配，留给 pickCost
+		// 第一层硬路由选锁定的目标；已有 binding 的旧会话照常解析/保留粘性。
 		stickyState = reqlog.StickyNoKey
 	default:
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
@@ -2076,12 +2112,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stickyUID = ""
-		// 降级换模型后按新模型判断硬路由候选：新模型上有窗口内到期候选时仍走硬路由，
-		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
-		if h.cfg.Pool != nil && h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+		// 降级换模型后按新模型判断硬路由候选：
+		//   - bypass=true 且有候选时仍走硬路由，不解析粘性；
+		//   - bypass=false 时有候选且本会话无 binding，留给第一层硬路由选号；
+		//     已有 binding 的旧会话照常解析粘性（#407）。
+		hasExpiring := h.cfg.Pool != nil && h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+		if hasExpiring && h.cfg.Pool.ExpiringFirstBypassSticky() {
 			return
 		}
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
+		sm := stickyModelFor(curModel)
+		if hasExpiring && !h.cfg.Session.HasBindingForModel(bindKey, sm) {
+			return
+		}
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, sm); ok {
 			stickyUID = uid
 		}
 	}
@@ -3219,6 +3262,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 状态码仍是 200（客户端可见语义不动），但记账不能再记 success，否则这块
 			// 发生率在面板里永远是 0。
 			_, hasUsage := stats.Tokens()
+			incompleteTools := stats.IncompleteToolCalls()
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：只有「注释/心跳行已先写出、响应头已提交」
@@ -3283,6 +3327,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeInterrupted
 				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用流在末帧 usage 前结束（finish=%q，客户端拿到的参数可能半截）",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, stats.FinishReason())
+			case len(incompleteTools) > 0:
+				// 与上一条同类，但末帧 usage 齐全（或客户端没要 usage）：只看参数本身。
+				// 上游把 tool_call 参数剪在半截，客户端拿着解析不了的 JSON 只能弃跑
+				// 这一回合（Hermes 侧报「只有思考没有正文」）。字节与状态码不动，只记账。
+				st.outcome = reqlog.OutcomeInterrupted
+				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用参数不完整（finish=%q 调用=%s，客户端拿到的 JSON 解析不了，回合未执行）",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, stats.FinishReason(), strings.Join(incompleteTools, ","))
 			default:
 				st.outcome = reqlog.OutcomeSuccess
 			}
@@ -3664,6 +3715,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess
+		// 非流式（含伪流式聚合）同样要认异常终态：上游在聚合体里用 abort/error 收尾，
+		// 此前这里无条件记 success（面板查不到失败请求，issue #432）。
+		st.finishReason = responseFinishReason(resp)
+		if abnormalFinishReason(st.finishReason) {
+			if r.Context().Err() != nil {
+				st.outcome = reqlog.OutcomeInterrupted
+			} else {
+				st.outcome = reqlog.OutcomeStreamError
+			}
+		}
 		st.toks = completionTokens(resp)
 		if ud.HasCacheTokens {
 			st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
@@ -4104,6 +4165,12 @@ func modelQuotaCode(reason string) int {
 // 首帧与末帧几乎同时到）时，total−ttfb 只剩几毫秒，拿它当分母会把几百 token 除成
 // 上万 tok/s 的幻数。这种形态下「生成时长」根本不可测，诚实的分母只有端到端。
 //
+// minGenWindow 只拦住「毫秒级」的那个极端；窗口落在 200ms～几百 ms 的「长 TTFB +
+// 一次回吐」仍会除出幻数（issue #445 实测：TTFB 34.005s、总 34.256s、1554 token →
+// 6191 tok/s，把只有 10 条样本的小时均值拉到 857.5 tok/s）。因此再叠一道可信度守卫：
+// 折算速率高过 maxPlausibleTPS、或 TTFB 超过生成窗口的 maxTTFBGenRatio 倍，都视为
+// 生成窗口不可测，同样退回端到端（与上面同一兜底语义：保留样本、不改 vn 计数）。
+//
 // 用量账本（handler）与控制台流水行（logging.go）都走这一个函数：两处各算一遍时
 // 口径漂移过一次（流水行漏扣 TTFB、与面板数字对不上），共用是防再次分叉的唯一办法。
 func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64, bool) {
@@ -4112,7 +4179,11 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 	}
 	gen := total
 	if g := total - ttfb; g >= minGenWindow {
-		gen = g
+		rate := float64(completionTokens) / g.Seconds()
+		// 可信度守卫（issue #445）：速率或 TTFB/生成窗口比超出合理范围 → 窗口不可测。
+		if ttfb <= maxTTFBGenRatio*g && rate <= maxPlausibleTPS {
+			gen = g
+		}
 	}
 	return float64(completionTokens) / gen.Seconds(), true
 }
@@ -4122,6 +4193,20 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 // 末帧通常铺满剩余窗口，200ms 远低于正常生成时长，不影响真实快速输出（缓存命中后的
 // 爆发）被如实报告。
 const minGenWindow = 200 * time.Millisecond
+
+// 生成窗口可信度上限（issue #445）。
+//
+// maxPlausibleTPS：单次响应能报出的合理速率上限（tok/s）。实测正常样本峰顶约
+// 500 tok/s（12-26 18:39，4503ms 生成 2268 token）；攒批回吐的伪速率都在 850+，
+// 600 给真实提速留了余量，又能兜住「TTFB 不算太离谱、但窗口仍太短」的样本。
+//
+// maxTTFBGenRatio：TTFB 超过生成窗口的这个倍数时，说明首帧等了太久、剩下那截
+// 窗口不代表真实生成段（攒批样本多为 10~200 倍）。20 倍以内不动——短回答
+// （如 10 token / TTFB 4.8s / 窗口 372ms，比值 12.9）应保留原读数。
+const (
+	maxPlausibleTPS = 600.0
+	maxTTFBGenRatio = 20
+)
 
 // promptTooLongMessage 11115 透传 message：上游 body 原文（含真实 token 数/
 // 上限值/requestId，客户端自行排查）；空 body 兜底为可读分类短文案（不编造原文）。
@@ -4386,6 +4471,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//     一次就禁会在上游抖一下时把整池打光（这个坑本项目踩过一次）。死号在阈值
 		//     内仍会被选中重试，但最多 3 次即出池，不再每请求刷 401。
 		if uerr != nil && upstream.IsGatewayUnauthorized(uerr.Status, body) {
+			// 并发在途的多个请求会同时吃到同一个 401（#438）：窗口内只让一个进入
+			// refresh 求证与计数，其余按同一次事件跳过，避免瞬间打满 3 次阈值。
+			if !h.gw401.claim(uid, time.Now()) {
+				return
+			}
 			// 先 refresh 求证再计死：网关 401 有两种成因，响应体完全一样（APISIX/
 			// openresty 的 HTML 页，无业务信封），单看 401 分不出来——
 			//   a) token 真失效 → refresh 被拒 → 该计死；
@@ -4854,4 +4944,16 @@ func abnormalFinishReason(s string) bool {
 		return true
 	}
 	return false
+}
+
+// responseFinishReason 取非流式聚合响应第一个 choice 的 finish_reason（空 = 没给）。
+func responseFinishReason(resp map[string]any) string {
+	choices, _ := resp["choices"].([]any)
+	for _, ci := range choices {
+		c, _ := ci.(map[string]any)
+		if fr, _ := c["finish_reason"].(string); strings.TrimSpace(fr) != "" {
+			return strings.TrimSpace(fr)
+		}
+	}
+	return ""
 }

@@ -129,7 +129,7 @@ func TestCodeSemantics(t *testing.T) {
 // TestDecorateAuthURL 覆盖授权链接参数补齐（对齐官方 appendHostLoginJourneyParams /
 // appendAuthUrlParams）：
 //
-//   - version：所有已复核站点都补（CN 5.13.1 / GL 5.12.5）——真机两侧链接都带它；
+//   - version：所有已复核站点都补（CN 5.13.2 / GL 5.13.4）——真机两侧链接都带它；
 //     CN 授权页还会把它转给 console/auth/risk-context。
 //   - loginSessionId：与 nonce 同一道闸，只对 platform=workbuddy（CN）补；真机国际版
 //     链接（platform=workbuddy-ai）没有这个参数。
@@ -146,7 +146,7 @@ func TestDecorateAuthURL(t *testing.T) {
 	if !containsParam(t, got, "loginSessionId", sid) {
 		t.Errorf("cn 站未补 loginSessionId: %s", got)
 	}
-	// 国际版：补 version（当前分发包 5.12.5），但不补 loginSessionId（真机链接里没有）。
+	// 国际版：补 version（当前分发包 5.13.4），但不补 loginSessionId（真机链接里没有）。
 	for _, id := range []string{SiteIntl, SiteWorkBuddy} {
 		got := DecorateAuthURL(base, For(id), "", sid)
 		u, err := url.Parse(got)
@@ -357,5 +357,25 @@ func TestLoginEndpointHeaderVariants(t *testing.T) {
 		if ac[k] != "true" {
 			t.Errorf("login/account %s=%q want true", k, ac[k])
 		}
+	}
+}
+
+// TestAuthStateDeviceHeadersCNOnly 国内版 5.13.1 起 /auth/state 带设备头；国际版 5.12.4 尚未引入。
+func TestAuthStateDeviceHeadersCNOnly(t *testing.T) {
+	cn := For(SiteCN).HeadersForState("tok")
+	id := cn["X-Device-Id"]
+	if id == "" || cn["X-Channel-Device-Id"] != id {
+		t.Fatalf("CN auth/state 设备头缺失或两 id 不一致: id=%q chan=%q", id, cn["X-Channel-Device-Id"])
+	}
+	v4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	if !v4.MatchString(id) {
+		t.Errorf("X-Device-Id 不是小写 UUIDv4 形态: %q", id)
+	}
+	if cn["X-Device-Name"] != "MacBook%20Pro" {
+		t.Errorf("X-Device-Name=%q want MacBook%%20Pro", cn["X-Device-Name"])
+	}
+	gl := For(SiteIntl).HeadersForState("tok")
+	if gl["X-Device-Id"] != "" || gl["X-Channel-Device-Id"] != "" || gl["X-Device-Name"] != "" {
+		t.Errorf("国际版不应发设备头: %q %q %q", gl["X-Device-Id"], gl["X-Channel-Device-Id"], gl["X-Device-Name"])
 	}
 }
