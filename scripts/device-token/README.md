@@ -183,8 +183,10 @@ OAuth 扫码登录一次；登录 `auth/state`、`auth/token` 会带上令牌并
 - 全局单文件/全局推送 = 所有 CN 号共用同一台设备令牌，上游会把这些号关联成同一设备。
   多号建议用**按号目录**或**按号推送**。
 - 但同一台机器跑同一套官方 SDK 只能生成同一设备的令牌；要让每个号有不同设备画像，
-  需要不同机器，或用社区更重的方案（`ithtelab/workbuddy-manager` 的 Frida 替换设备画像，
-  需 Windows / Wine + 官方 DLL）。本仓不打包这类运行时。
+  需要不同机器，或使用可选外部工具 `tools/device-token-profiles/`（移植自
+  `workbuddy-manager`，MIT；Frida 替换压缩设备画像，需 Windows / Wine + 官方 DLL +
+  ptrace，按号写入 `device_token_file` 目录或推送 API）。本仓仍不打包官方运行时，
+  且合成画像能否通过服务端风控取决于上游策略。
 - 社区参考：`niyouqianma/workbuddy2api-hub`（MIT，`docs/DEVICE-TOKEN.md`）、
   `yreidev/workbuddy2api-panel`（AGPL，`docs/device-token.md`）、
   `cv-superding/WorkBuddy-Switch2api`（MIT，`device_token.rs`，实测令牌长度）。
