@@ -17,35 +17,11 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VE
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/login ./cmd/login \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit
 
-FROM alpine:3.20 AS runtime
-# python3：login.sh 的 JSON 解析 / 签到 / 落盘；bash：shell 脚本体。
-RUN apk add --no-cache wget ca-certificates tzdata python3 bash \
- && adduser -D -u 10001 app \
- && mkdir -p /app/auths /app/data \
- && chown -R app:app /app
-WORKDIR /app
-# 脚本置入 + 去 CRLF（Windows 检出可能性）在切到 app 之前以 root 完成——
-# app 对 root 所有文件无写权限，sed -i 需要写权限。
-COPY --from=build /out/wb2api /app/wb2api
-COPY --from=build /out/signin_bin /app/signin_bin
-COPY --from=build /out/login /app/login
-COPY --from=build /out/credit /app/credit
-COPY login.sh signin.sh credit.sh /app/
-COPY scripts/probe_active.py /app/scripts/probe_active.py
-RUN sed -i 's/\r$//' /app/login.sh /app/signin.sh /app/credit.sh && chmod 755 /app/login.sh /app/signin.sh /app/credit.sh
-# 镜像不带真实配置：落 example 作为默认（生产由挂载卷 /app/config.json 覆盖）
-COPY config.example.json /app/config.json
-USER app
-EXPOSE 7863
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
-  CMD wget -qO- http://127.0.0.1:7863/healthz || exit 1
-ENTRYPOINT ["/app/wb2api", "-config", "/app/config.json"]
-
 # 可选运行阶段：带 Wine 的 Debian 镜像，供内置设备令牌供给器在容器内拉起
 # 官方 Windows 版 turing_sdk.node + node.exe（方案 A）。
 # 构建：docker build --target wine -t wb2api-wine:local .
 # 配套 compose：docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d --build
-# 默认阶段仍是上面的 alpine runtime；不配 SDK 时无需此镜像。
+# 放在 runtime 之前，保证默认 docker build / CI 仍产出精简的 Alpine runtime。
 FROM debian:bookworm-slim AS wine
 # 境内构建可加 --build-arg APT_MIRROR=mirrors.aliyun.com 换源，避免 deb.debian.org 下载超时。
 ARG APT_MIRROR=deb.debian.org
@@ -74,6 +50,31 @@ COPY config.example.json /app/config.json
 USER app
 # Wine 首次启动写 $HOME/.wine；compose 将 ./wine-home 挂到 /home/app 持久化前缀。
 ENV HOME=/home/app
+EXPOSE 7863
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
+  CMD wget -qO- http://127.0.0.1:7863/healthz || exit 1
+ENTRYPOINT ["/app/wb2api", "-config", "/app/config.json"]
+
+# 默认运行阶段：精简 Alpine 镜像（CI 不指定 --target 时构建这一段）。
+FROM alpine:3.20 AS runtime
+# python3：login.sh 的 JSON 解析 / 签到 / 落盘；bash：shell 脚本体。
+RUN apk add --no-cache wget ca-certificates tzdata python3 bash \
+ && adduser -D -u 10001 app \
+ && mkdir -p /app/auths /app/data \
+ && chown -R app:app /app
+WORKDIR /app
+# 脚本置入 + 去 CRLF（Windows 检出可能性）在切到 app 之前以 root 完成——
+# app 对 root 所有文件无写权限，sed -i 需要写权限。
+COPY --from=build /out/wb2api /app/wb2api
+COPY --from=build /out/signin_bin /app/signin_bin
+COPY --from=build /out/login /app/login
+COPY --from=build /out/credit /app/credit
+COPY login.sh signin.sh credit.sh /app/
+COPY scripts/probe_active.py /app/scripts/probe_active.py
+RUN sed -i 's/\r$//' /app/login.sh /app/signin.sh /app/credit.sh && chmod 755 /app/login.sh /app/signin.sh /app/credit.sh
+# 镜像不带真实配置：落 example 作为默认（生产由挂载卷 /app/config.json 覆盖）
+COPY config.example.json /app/config.json
+USER app
 EXPOSE 7863
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
   CMD wget -qO- http://127.0.0.1:7863/healthz || exit 1
