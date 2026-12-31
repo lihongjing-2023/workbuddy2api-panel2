@@ -104,13 +104,36 @@ curl -fsS "http://127.0.0.1:7863/panel/api/device_token" -H "Authorization: Bear
 
 | `auto.last_error` / 日志关键字 | 原因与处理 |
 |---|---|
-| `找不到 wine64 / wine` | 未使用 `wine` 阶段构建；确认用的是 `docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d --build` |
+| `找不到 wine64 / wine` | Debian `wine64` 包装在 `/usr/lib/wine/wine64`，不在默认 PATH；compose 的 `PATH` 必须追加 `:/usr/lib/wine`（或用 `wine` 阶段镜像但未加 PATH） |
+| `wine: '/home/app' is not owned by you` | `wine-home` 挂载目录属主必须是容器 uid（默认 10001）：`chown -R 10001:10001 ./wine-home`；仅 `chmod 777` 且属主 root 时 Wine 仍拒绝 |
+| `exit status 216` / `Node.js is only supported on Windows 8.1` | Wine 8 默认模拟 Win7，Node 22 拒绝启动；设 `NODE_SKIP_PLATFORM_CHECK=1`，并一次性 `docker exec -e HOME=/home/app workbuddy2api wine64 winecfg -v win10` |
 | `SDK 目录不可用` / `device_token_node 不可用` | 挂载路径写错或权限不足；检查 `ls -l /opt/turing-linux/` 与 `chmod -R a+rX ./deploy/device-token-wine/bundle` |
 | `SDK 目录缺少 index.cjs 与 build/Release/turing_sdk.node` | 解压层级不对，应为 `deploy/device-token-wine/bundle/turing-sdk/` 直接含 `index.cjs` |
 | `SDK 区域标记 … 无效或不属于国内版` | `build/Release/turing-sdk-variant.json` 须为 `{"variant":"domestic"}`（包内已确认） |
 | `辅助脚本没有输出令牌 JSON` / `timeout` | 首次 Wine 初始化或消息泵编译失败；确认镜像内有 `x86_64-w64-mingw32-gcc`，查看 `docker compose logs` 里 `[设备令牌]` 详细 stderr；失败后每 1 分钟自动重试 |
 | Wine 报缺 `VCRUNTIME140.dll` / `MSVCP140.dll` | 确认 3 个 DLL 与 `node.exe` 同目录挂载 |
 | 容器反复重启 / `permission denied` | 挂载目录属主与 `PUID/PGID`（默认 10001）不一致：`chown -R 10001:10001 ./auths ./data ./wine-home`，或 `PUID=$(id -u) PGID=$(id -g) docker compose ... up -d` |
+
+## 已验证的实操注记（Debian 12 + wine64 8.0 + Node 22.23.4）
+
+CI 从本仓 `wine` 阶段发布的镜像已自带 `wine64` 与 `x86_64-w64-mingw32-gcc`；若服务器已在运行该镜像，**无需本地重新构建**，只需在 `docker-compose.yml` 追加以下两项后 `docker compose up -d --no-build`：
+
+```yaml
+    environment:
+      - PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wine
+      - WB2A_DEVICE_TOKEN_SDK_DIR=/opt/turing-linux/turing-sdk
+      - WB2A_DEVICE_TOKEN_NODE=/opt/turing-linux/node.exe
+      - NODE_SKIP_PLATFORM_CHECK=1
+    volumes:
+      - ./deploy/device-token-wine/bundle/turing-sdk:/opt/turing-linux/turing-sdk:ro
+      - ./deploy/device-token-wine/bundle/node.exe:/opt/turing-linux/node.exe:ro
+      - ./deploy/device-token-wine/bundle/vcruntime140.dll:/opt/turing-linux/vcruntime140.dll:ro
+      - ./deploy/device-token-wine/bundle/vcruntime140_1.dll:/opt/turing-linux/vcruntime140_1.dll:ro
+      - ./deploy/device-token-wine/bundle/msvcp140.dll:/opt/turing-linux/msvcp140.dll:ro
+      - ./wine-home:/home/app
+```
+
+前置：`mkdir -p wine-home && chown -R 10001:10001 wine-home && chmod -R a+rX deploy/device-token-wine/bundle`。实测日志为 `[设备令牌] 内置 SDK 供给器已生成令牌（长度 1066，4m0s 后刷新）`，`/panel/api/device_token` 返回 `mode=auto, ready=true, token_prefix=v3:A…`。
 
 ## 注意事项与回退
 
