@@ -52,13 +52,25 @@ echo "WB2A_API_KEY=$(openssl rand -hex 24)" >> .env
 
 ---
 
-## 步骤 2：构建并启动（一条命令）
+## 步骤 2：构建并启动
+
+若部署目录不含源码（只有 `docker-compose.yml` + 数据 + SDK），先把已推送的源码浅克隆到独立目录，并把服务器上 `docker-compose.wine.yml` 的 `build.context: .` 改为该目录（避免把 34MB zip 与 SDK 当作构建上下文传给 Docker）：
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d --build \
-  --build-arg GOPROXY=https://goproxy.cn,direct   # 境内可加速，境外可去掉该行
+git clone --depth 1 https://github.com/lihongjing-2023/workbuddy2api-panel2.git /root/wb2api-src
+sed -i 's|context: \.|context: /root/wb2api-src|' docker-compose.wine.yml
+```
+
+分两步构建与启动（`--build-arg` 只能用于 `build`，不能挂在 `up` 上）：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.wine.yml \
+  build --build-arg GOPROXY=https://goproxy.cn,direct --build-arg APT_MIRROR=mirrors.aliyun.com
+docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d
 docker compose -f docker-compose.yml -f docker-compose.wine.yml logs -f --tail=80
 ```
+
+境内服务器务必带 `APT_MIRROR=mirrors.aliyun.com`，并先 `mkdir -p wine-home && chmod 777 wine-home`；首次 apt 安装 wine64 + mingw 约数百 MB，低配机器需预留磁盘与内存。
 
 说明：
 

@@ -47,11 +47,19 @@ ENTRYPOINT ["/app/wb2api", "-config", "/app/config.json"]
 # 配套 compose：docker compose -f docker-compose.yml -f docker-compose.wine.yml up -d --build
 # 默认阶段仍是上面的 alpine runtime；不配 SDK 时无需此镜像。
 FROM debian:bookworm-slim AS wine
+# 境内构建可加 --build-arg APT_MIRROR=mirrors.aliyun.com 换源，避免 deb.debian.org 下载超时。
+ARG APT_MIRROR=deb.debian.org
 # wine64：加载 Windows 原生 turing_sdk.node / node.exe；
 # gcc-mingw-w64-x86-64：提供 x86_64-w64-mingw32-gcc，按需编译 N-API Win32 消息队列泵；
 # wget：HEALTHCHECK；python3/bash：login.sh 等脚本。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget ca-certificates tzdata python3 bash wine64 gcc-mingw-w64-x86-64 \
+RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 \
+      -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+      wget ca-certificates tzdata python3 bash wine64 gcc-mingw-w64-x86-64 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 10001 -m app
 WORKDIR /app
